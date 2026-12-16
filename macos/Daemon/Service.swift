@@ -1,10 +1,11 @@
 import Foundation
 import LocalAuthentication
+import Network
 
 protocol Storage {
   func get(_ name: String) throws -> Profile
   func list() throws -> [Summary]
-  func save(_ p: Profile, creating: Bool) throws
+  func save(_ p: Profile, replacing original: String?) throws
   func delete(_ name: String) throws
   func environments() throws -> [EnvironmentProfile]
   func saveEnvironment(_ env: EnvironmentProfile, replacing original: String?) throws
@@ -56,13 +57,21 @@ final class Service {
   }
 
   func lock() {
+    lockManagement(stopProxies: true)
+  }
+
+  func lockForScreen() {
+    lockManagement(stopProxies: false)
+  }
+
+  private func lockManagement(stopProxies: Bool) {
     state.lock()
+    defer { state.unlock() }
     generation += 1
     locked = true
     activeAuth?.invalidate()
     activeAuth = nil
-    proxies.closeAll()
-    state.unlock()
+    if stopProxies { proxies.closeAll() } else { proxies.disableDebug() }
   }
 
   // All authorized actions recheck the lock generation before committing.
@@ -110,17 +119,29 @@ final class Service {
   }
 
   func handle(_ q: Request, cli: Bool, pid: pid_t) throws -> Reply {
-    guard q.localLogin == nil || q.action == "set-local-login" else {
+    guard q.debugMode == nil || q.action == "debug" else {
+      throw Failure(L("请单独设置调试日志。", "Manage debug logs separately."))
+    }
+    if q.interceptor != nil || q.interceptorSHA256 != nil {
+      guard !cli, q.action == "update-connection", let script = q.interceptor,
+        script.isEmpty ? q.interceptorSHA256 == nil :
+          valid(script, #"[A-Za-z0-9_-]{1,64}\.py"#) && valid(q.interceptorSHA256 ?? "", "[a-f0-9]{64}")
+      else {
+        throw Failure(L("请在连接参数中选择有效的拦截脚本。", "Select a valid interceptor in Connection Settings."))
+      }
+    }
+    guard q.untilShutdown == nil || ["start", "restart", "start-local"].contains(q.action) else {
+      throw Failure(L("仅启动代理时可选择持续运行。", "Continuous access is only available when starting a proxy."))
+    }
+    guard q.newName == nil || q.action == "rename-proxy" else {
+      throw Failure(L("请单独重命名代理。", "Rename the proxy separately."))
+    }
+    guard q.localLogin == nil || q.action == "set-local-login" || q.action == "update-connection" else {
       throw Failure(L("请单独设置本地登录凭据", "Set local credentials separately."))
     }
-    if q.bucketMode != nil {
+    if q.bucketMode != nil && q.action != "update-connection" {
       guard q.action == "save", let kind = q.kind, proxySpecs[kind]?.supportsBucketMode == true
-      else {
-        throw Failure(
-          L(
-            "仅 S3 和阿里云 OSS 代理可设置桶名模式",
-            "Bucket naming is available only for S3 and Alibaba Cloud OSS proxies."))
-      }
+      else { throw invalidBucketMode }
     }
     // A dedicated action makes older services reject a deletion instead of silently merging values.
     if q.action == "save-secret-fields" {
@@ -148,19 +169,78 @@ final class Service {
       }
     }
     if q.action == "status" {
-      if isLocked { return Reply(locked: true) }
+      if isLocked { return Reply(locked: true, hasRunningProxies: proxies.hasRunningProxies()) }
       let result = Reply(
         profiles: try vault.list(), running: proxies.snapshot(), locked: false,
-        environments: cli ? nil : try vault.environments())
+        environments: cli ? nil : try vault.environments(), serviceBuild: MacKMSVersion.serviceBuild)
       state.lock()
       defer { state.unlock() }
       return epoch == generation ? result : Reply(locked: true)
     }
     guard !isLocked else { throw Failure(L("MacKMS 已锁定，请先解锁", "Unlock MacKMS to continue.")) }
     switch q.action {
-    case "set-local-login", "remove-local-login", "start-local":
-      guard !cli else { throw Failure(L("请在应用中管理本地登录", "Manage local credentials in the app.")) }
-      return try localLoginAction(q, epoch: epoch)
+    case "debug":
+      guard !cli, let id = q.name, let mode = q.debugMode else {
+        throw Failure(L("请在应用中查看调试日志。", "View debug logs in the app."))
+      }
+      if mode == .detail {
+        let target = try proxies.debugProfile(id)
+        guard target.kind == "trino" else {
+          throw Failure(L("仅 Trino 支持详细日志。", "Detailed logs are only available for Trino."))
+        }
+        return try approved(
+          epoch, L("在 \(target.name) 的调试日志中显示 SQL 和结果片段，可能包含敏感数据。",
+                   "Show SQL and result snippets in debug logs for \(target.name). They may contain sensitive data.")
+        ) {
+          Reply(debug: try proxies.debug(id, command: mode))
+        }
+      }
+      state.lock()
+      defer { state.unlock() }
+      guard generation == epoch else { throw Failure(L("服务已锁定", "The service is locked.")) }
+      return Reply(debug: try proxies.debug(id, command: mode))
+    case "rename-proxy":
+      guard let name = q.name, valid(name, alias), let version = q.version,
+        let newName = q.newName, q.kind == nil, q.values == nil, q.port == nil, q.access == nil,
+        q.refs == nil, q.argv == nil, q.cwd == nil, q.names == nil, q.ttl == nil,
+        q.environment == nil, q.http == nil, q.rebind == nil
+      else {
+        throw Failure(L("无效的代理重命名请求。", "Invalid proxy rename request."))
+      }
+      let entries = try vault.list()
+      let stale = Failure(
+        L("配置已更新，请刷新后重试", "The configuration has changed. Refresh and try again."))
+      guard let current = entries.first(where: { $0.name == name }), current.version == version
+      else { throw stale }
+      guard proxySpecs[current.kind] != nil else {
+        throw Failure(L("只能重命名代理配置。", "Only proxy configurations can be renamed."))
+      }
+      guard valid(newName, alias), current.kind != "http" || EnvironmentProfile.validName(newName)
+      else { throw Failure(L("别名无效", "Invalid alias.")) }
+      guard newName != name else {
+        throw Failure(L("请输入不同的新别名。", "Enter a different alias."))
+      }
+      guard !entries.contains(where: { $0.name == newName }) else {
+        throw Failure(L("别名已被使用", "This alias is already in use."))
+      }
+      guard !proxies.isRunning(name) else {
+        throw Failure(L("请先停止代理再重命名。", "Stop the proxy before renaming it."))
+      }
+      return try approved(
+        epoch, L("将代理「\(name)」重命名为「\(newName)」。", "Rename proxy “\(name)” to “\(newName)”.")
+      ) {
+        var entry = try vault.get(name)
+        guard entry.version == version, entry.kind == current.kind else { throw stale }
+        entry.name = newName
+        entry.version = UUID().uuidString
+        try vault.save(entry, replacing: name)
+        return Reply()
+      }
+    case "update-connection", "set-local-login", "remove-local-login", "start-local":
+      guard !cli else {
+        throw Failure(L("请在应用中管理本地连接参数。", "Manage connection settings in the app."))
+      }
+      return try connectionAction(q, epoch: epoch)
     case "http-config":
       guard !cli, let name = q.name, valid(name, alias) else {
         throw Failure(L("无效的配置请求", "Invalid configuration request."))
@@ -301,12 +381,12 @@ final class Service {
         reason += L(
           "本地客户端将使用实验性桶别名 files。", " Local clients will use the experimental bucket alias files.")
       }
-      return try save(entry, creating: old == nil, epoch: epoch, reason: reason)
+      return try save(entry, replacing: old?.name, epoch: epoch, reason: reason)
     case "start", "restart":
       guard let names = q.names, !names.isEmpty, Set(names).count == names.count,
-        names.allSatisfy({ valid($0, alias) }), let ttl = q.ttl, (1...28800).contains(ttl),
-        q.access == "loopback"
+        names.allSatisfy({ valid($0, alias) }), q.access == "loopback"
       else { throw Failure(L("请指定代理和有效期限", "Specify a proxy and a valid duration.")) }
+      let duration = try durationNotice(q)
       let restart = q.action == "restart"
       let metadata = try vault.list()
       guard
@@ -321,8 +401,8 @@ final class Service {
       let action = restart ? L("重启", "Restart") : L("开启", "Start")
       let list = names.joined(separator: ", ")
       let reason = L(
-        "\(action)免密代理 \(list)，有效期 \(ttl) 秒。本机其他程序也能使用这些权限。\(notice)",
-        "\(action) \(list) without a password for \(ttl) \(ttl == 1 ? "second" : "seconds"). Other apps on this Mac can also use this access.\(notice)"
+        "\(action)免密代理 \(list)，\(duration)。锁屏期间其他本机程序也能使用这些权限。\(notice)",
+        "\(action) \(list) without a password \(duration). Other apps on this Mac can use this access even while the screen is locked.\(notice)"
       )
       return try approved(epoch, reason) {
         let profiles = try names.map { try vault.get($0) }
@@ -330,7 +410,7 @@ final class Service {
           throw Failure(
             L("仅允许显式配置为免密的代理", "Select only proxies configured for passwordless access."))
         }
-        try proxies.open(profiles, pid: nil, ttl: ttl, restart: restart, fromGUI: !cli)
+        try proxies.open(profiles, pid: nil, ttl: q.ttl, restart: restart, fromGUI: !cli)
         return Reply()
       }
     case "stop-all":
@@ -416,43 +496,60 @@ final class Service {
       "\nLocal clients using \(list) will receive the actual bucket name.")
   }
 
-  private func save(_ entry: Profile, creating: Bool, epoch: Int, reason: String) throws -> Reply {
+  private func save(
+    _ entry: Profile, replacing original: String?, epoch: Int, reason: String,
+    validate: () throws -> Void = {}
+  ) throws -> Reply {
     try approved(epoch, reason) {
-      try vault.save(entry, creating: creating)
+      try validate()
+      try vault.save(entry, replacing: original)
       proxies.close([entry.name])
       return Reply()
     }
   }
 
-  private func localLoginAction(_ q: Request, epoch: Int) throws -> Reply {
+  // A missing or zero TTL alone must never grant continuous access.
+  private func durationNotice(_ q: Request) throws -> String {
+    if q.untilShutdown == true, q.ttl == nil {
+      return L("持续运行至注销或关机", "until logout or shutdown")
+    }
+    guard q.untilShutdown != true, let ttl = q.ttl, (1...28800).contains(ttl) else {
+      throw Failure(L("请指定有效期限", "Specify a valid duration."))
+    }
+    return L("有效期 \(ttl) 秒", "for \(ttl) \(ttl == 1 ? "second" : "seconds")")
+  }
+
+  private func connectionAction(_ q: Request, epoch: Int) throws -> Reply {
     guard let name = q.name, valid(name, alias), let version = q.version,
-      q.kind == nil, q.values == nil, q.port == nil, q.access == nil, q.http == nil,
+      q.kind == nil, q.values == nil, q.http == nil,
+      q.action == "update-connection" || (q.port == nil && q.access == nil),
       q.environment == nil, q.rebind == nil, q.refs == nil, q.argv == nil, q.cwd == nil,
       q.names == nil, q.action == "start-local" || q.ttl == nil
-    else { throw Failure(L("无效的本地登录请求", "Invalid local credentials request.")) }
+    else { throw Failure(L("无效的本地连接请求", "Invalid connection settings request.")) }
     var entry = try vault.get(name)
     guard entry.version == version else {
       throw Failure(L("配置已更新，请刷新后重试", "The configuration has changed. Refresh and try again."))
+    }
+    if q.action == "update-connection" {
+      return try updateConnection(q, saved: entry, epoch: epoch)
     }
     guard entry.access == "session", proxySpecs[entry.kind]?.accessModes.contains("session") == true
     else {
       throw Failure(L("仅支持会话口令代理", "Only proxies with password authentication are supported."))
     }
     if q.action == "start-local" {
-      guard let ttl = q.ttl, (1...28800).contains(ttl) else {
-        throw Failure(L("请指定有效期限", "Specify a valid duration."))
-      }
+      let duration = try durationNotice(q)
       try checkLocalLogin(entry)
       let notice =
         entry.bucketMode == .original
         ? L("本地客户端将使用真实桶名。", " Local clients will use the actual bucket name.") : ""
       let reason = L(
-        "使用本地登录凭据启动代理 \(name)，有效期 \(ttl) 秒。\(notice)",
-        "Start proxy \(name) with local credentials for \(ttl) \(ttl == 1 ? "second" : "seconds").\(notice)"
+        "使用本地登录凭据启动代理 \(name)，\(duration)。锁屏后继续运行。\(notice)",
+        "Start proxy \(name) with local credentials \(duration), even while the screen is locked.\(notice)"
       )
       return try approved(epoch, reason) {
         let worker = try workerProfile(entry, fixed: true)
-        try proxies.open([worker], pid: nil, ttl: ttl, fromGUI: true, fixed: true)
+        try proxies.open([worker], pid: nil, ttl: q.ttl, fromGUI: true, fixed: true)
         return Reply()
       }
     }
@@ -470,7 +567,117 @@ final class Service {
     let reason = L(
       "\(action)代理 \(name) 的本地登录凭据。已有授权将撤销。",
       "\(action) local credentials for proxy \(name). Existing grants will be revoked.")
-    return try save(entry, creating: false, epoch: epoch, reason: reason)
+    return try save(entry, replacing: name, epoch: epoch, reason: reason)
+  }
+
+  private var invalidBucketMode: Failure {
+    Failure(
+      L(
+        "仅 S3 和阿里云 OSS 代理可设置桶名模式",
+        "Bucket naming is available only for S3 and Alibaba Cloud OSS proxies."))
+  }
+
+  // Edit a copy of the saved proxy. No upstream fields are accepted or sent back to the GUI.
+  private func updateConnection(_ q: Request, saved: Profile, epoch: Int) throws -> Reply {
+    guard let spec = proxySpecs[saved.kind] else {
+      throw Failure(L("仅代理可设置本地连接参数。", "Only proxies have local connection settings."))
+    }
+    var entry = saved
+    var changes = [String]()
+    if let port = q.port, port != saved.port {
+      guard (1024...65535).contains(port) else {
+        throw Failure(L("本地端口应为 1024 到 65535。", "Enter a local port from 1024 to 65535."))
+      }
+      if let oldPort = saved.port, var http = saved.http, http.group.isEmpty,
+        let index = http.hosts.firstIndex(where: { $0.input == "127.0.0.1:\(oldPort)" })
+      {
+        guard !http.hosts.contains(where: { matchesLoopbackHost($0.input, port: port) }) else {
+          throw Failure(
+            L("新端口对应的输入 Host 已存在。", "The input host for the new port already exists."))
+        }
+        http.hosts[index].input = "127.0.0.1:\(port)"
+        entry.http = http
+      }
+      entry.port = port
+      changes.append(L("端口 \(port)", "port \(port)"))
+    }
+    if let access = q.access, access != saved.access {
+      guard spec.accessModes.contains(access) else {
+        throw Failure(L("此代理不支持所选访问策略。", "This proxy does not support the selected access policy."))
+      }
+      entry.access = access
+      changes.append(
+        access == "loopback" ? L("切换为免密", "switch to passwordless access")
+          : L("切换为口令认证", "require password authentication"))
+    }
+    if let mode = q.bucketMode {
+      guard spec.supportsBucketMode else { throw invalidBucketMode }
+      if mode != (saved.bucketMode ?? .alias) {
+        entry.bucketMode = mode
+        changes.append(
+          mode == .original ? L("使用真实桶名", "use the original bucket name")
+            : L("使用实验性桶别名 files", "use the experimental files alias"))
+      }
+    }
+    if let script = q.interceptor {
+      guard saved.kind == "trino" else {
+        throw Failure(L("仅 Trino 支持 SQL 拦截脚本。", "SQL interceptors are only available for Trino."))
+      }
+      entry.interceptor = script.isEmpty ? nil : script
+      entry.interceptorSHA256 = q.interceptorSHA256
+      if entry.interceptor != saved.interceptor || entry.interceptorSHA256 != saved.interceptorSHA256 {
+        changes.append(
+          script.isEmpty ? L("关闭 SQL 拦截", "disable SQL interception")
+            : L("使用 SQL 拦截脚本 \(script)", "use SQL interceptor \(script)"))
+      }
+    }
+    if entry.access == "loopback" {
+      guard q.localLogin == nil else {
+        throw Failure(L("免密代理不能设置本地凭据。", "Passwordless proxies cannot use local credentials."))
+      }
+      if saved.localLogin != nil {
+        entry.localLogin = nil
+        changes.append(L("清除本地登录凭据", "clear local credentials"))
+      }
+    } else if var login = q.localLogin {
+      let suppliedSecret = !login.password.isEmpty
+      if login.password.isEmpty, let prior = saved.localLogin { login.password = prior.password }
+      if let issue = login.issue(for: entry.kind) { throw Failure(issue) }
+      entry.localLogin = login
+      if suppliedSecret || login.username != saved.localLogin?.username {
+        changes.append(L("更新本地登录凭据", "update local credentials"))
+      }
+    }
+    let unchanged = Failure(L("连接参数没有变化。", "No connection settings changed."))
+    guard !changes.isEmpty else { throw unchanged }
+    if entry.port != saved.port { try checkPort(entry) }
+    entry.version = UUID().uuidString
+    let detail = changes.joined(separator: L("、", ", "))
+    let reason = L(
+      "更新代理 \(entry.name) 的连接参数（\(detail)）。已有授权将撤销。",
+      "Update connection settings for \(entry.name) (\(detail)). Existing grants will be revoked.")
+    return try save(entry, replacing: saved.name, epoch: epoch, reason: reason) {
+      // Only compare submitted secrets to stored credentials after local authentication.
+      guard let login = q.localLogin, !login.password.isEmpty else { return }
+      try checkLocalLogin(entry)
+      if entry.port == saved.port, entry.access == saved.access, entry.bucketMode == saved.bucketMode,
+        entry.interceptor == saved.interceptor, entry.interceptorSHA256 == saved.interceptorSHA256,
+        let prior = saved.localLogin, prior.username == login.username,
+        prior.password.utf8.elementsEqual(login.password.utf8)
+      {
+        throw unchanged
+      }
+    }
+  }
+
+  // The HTTP router normalizes zero-padded ports and IPv4-mapped IPv6 literals.
+  private func matchesLoopbackHost(_ input: String, port: Int) -> Bool {
+    guard let colon = input.lastIndex(of: ":"),
+      Int(input[input.index(after: colon)...]) == port else { return false }
+    let host = String(input[..<colon]).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+    if host == "127.0.0.1" { return true }
+    guard let address = IPv6Address(host), address.isIPv4Mapped else { return false }
+    return address.asIPv4 == .loopback
   }
 
   private func checkLocalLogin(_ entry: Profile) throws {
@@ -595,11 +802,18 @@ final class Service {
       }
       return Profile(name: name, kind: kind, values: values)
     }
-    guard let spec = proxySpecs[kind],
-      let port = q.port, (1024...65535).contains(port),
-      let access = q.access, spec.accessModes.contains(access)
-    else {
-      throw Failure(L("代理类型、本地端口或访问策略无效", "Invalid proxy type, local port or access policy."))
+    guard let spec = proxySpecs[kind] else {
+      throw Failure(
+        L(
+          "后台服务不支持此代理类型。请更新 MacKMS 并重启后台服务。",
+          "The background service does not support this proxy type. Update MacKMS and restart the service."))
+    }
+    guard let port = q.port, (1024...65535).contains(port) else {
+      throw Failure(L("本地端口应为 1024 到 65535。", "Enter a local port from 1024 to 65535."))
+    }
+    guard let access = q.access, spec.accessModes.contains(access) else {
+      throw Failure(
+        L("此代理不支持所选访问策略。", "This proxy does not support the selected access policy."))
     }
     if spec.supportsBucketMode, fields["token"] == "" { values["expires"] = nil }
     try spec.validate(values, previous: old, changes: fields)
@@ -611,7 +825,8 @@ final class Service {
     }
     return Profile(
       name: name, kind: kind, values: values.filter { !$0.value.isEmpty }, port: port,
-      access: access, bucketMode: bucketMode)
+      access: access, bucketMode: bucketMode, interceptor: old?.interceptor,
+      interceptorSHA256: old?.interceptorSHA256)
   }
 
   private func workerProfile(_ entry: Profile, fixed: Bool = false) throws -> Profile {

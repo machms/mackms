@@ -49,6 +49,14 @@ else:
     raise AssertionError("expected a local authentication error")
 
 with connection("local-pass" if mode == "basic" else "temp-token") as conn:
+    if mode == "policy":
+        for sql in ("DELETE FROM orders", "SELECT * FROM blocked"):
+            try:
+                conn.cursor().execute(sql)
+            except TrinoExternalError as exc:
+                assert exc.error_code == 42008
+            else:
+                raise AssertionError("expected the statement to be rejected locally")
     cursor = conn.cursor()
     cursor.execute('SELECT id FROM "订单" ORDER BY id')
     assert cursor.fetchall() == [[1], [9007199254740993]]

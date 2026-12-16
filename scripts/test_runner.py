@@ -7,6 +7,21 @@ from macos.Runner import kms_runner as runner
 
 
 class RunnerTests(unittest.TestCase):
+    def test_interceptor(self):
+        messages = []
+        job = dict(run="test", phase="intercept", input={"operation": "select"},
+                   source="def intercept(ctx): return ctx == {'operation': 'select'}")
+        runner.execute(dict(job, check=True, source="raise RuntimeError\n" + job["source"]),
+                       None, messages.append)
+        runner.execute(job, None, messages.append)
+        runner.execute(dict(job, input={"operation": "update"}), None, messages.append)
+        self.assertEqual(messages, [True, True, False])
+        for value in ("None", "1", "'true'", "{'op': 'allow'}"):
+            with self.assertRaises(TypeError):
+                runner.execute(dict(job, source=f"def intercept(ctx): return {value}"),
+                               None, messages.append)
+        self.assertEqual(len(messages), 3)
+
     def test_request_and_response_headers(self):
         job = dict(run="test", phase="post", method="GET", host="orders.test", path="/",
                    headers={"X-Example": ["one", "two"]},

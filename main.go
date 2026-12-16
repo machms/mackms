@@ -17,7 +17,7 @@ import (
 	"github.com/machms/mackms/internal/locale"
 )
 
-var buildVersion = "0.1.0-beta-dev"
+var buildVersion = "0.1.6-beta-dev"
 
 const help = `mkms · MacKMS 本地凭据管理
 
@@ -30,8 +30,9 @@ const help = `mkms · MacKMS 本地凭据管理
   mkms proxy add 别名 --type 类型 [--port 端口] [--access session|loopback] [--bucket-mode alias|original]
   mkms proxy update 别名 [--port 端口] [--access session|loopback] [--bucket-mode alias|original]
   mkms proxy list | info 别名 | remove 别名
-  mkms proxy start 别名… --access loopback --ttl 30m
-  mkms proxy restart 别名 [--ttl 30m]
+  mkms proxy rename 旧别名 新别名
+  mkms proxy start 别名… --access loopback [--ttl 30m | --until-shutdown]
+  mkms proxy restart 别名 [--ttl 30m | --until-shutdown]
   mkms proxy status | stop 别名 | stop --all
   mkms session list | revoke 会话ID
   mkms status | lock | unlock | open | version
@@ -52,8 +53,9 @@ const helpEnglish = `mkms · MacKMS local credential manager
   mkms proxy add ALIAS --type TYPE [--port PORT] [--access session|loopback] [--bucket-mode alias|original]
   mkms proxy update ALIAS [--port PORT] [--access session|loopback] [--bucket-mode alias|original]
   mkms proxy list | info ALIAS | remove ALIAS
-  mkms proxy start ALIAS… --access loopback --ttl 30m
-  mkms proxy restart ALIAS [--ttl 30m]
+  mkms proxy rename OLD_ALIAS NEW_ALIAS
+  mkms proxy start ALIAS… --access loopback [--ttl 30m | --until-shutdown]
+  mkms proxy restart ALIAS [--ttl 30m | --until-shutdown]
   mkms proxy status | stop ALIAS | stop --all
   mkms session list | revoke SESSION_ID
   mkms status | lock | unlock | open | version
@@ -66,20 +68,22 @@ Use proxy://ALIAS/FIELD for a local connection in session mode.
 Support  help@machms.dev`
 
 type request struct {
-	Language   string            `json:"language,omitempty"`
-	Action     string            `json:"action"`
-	Name       string            `json:"name,omitempty"`
-	Kind       string            `json:"kind,omitempty"`
-	Version    string            `json:"version,omitempty"`
-	Values     map[string]string `json:"values"`
-	Refs       references        `json:"refs,omitempty"`
-	Argv       []string          `json:"argv,omitempty"`
-	Cwd        string            `json:"cwd,omitempty"`
-	Port       int               `json:"port,omitempty"`
-	Access     string            `json:"access,omitempty"`
-	BucketMode string            `json:"bucketMode,omitempty"`
-	Names      []string          `json:"names,omitempty"`
-	TTL        int               `json:"ttl,omitempty"`
+	Language      string            `json:"language,omitempty"`
+	Action        string            `json:"action"`
+	Name          string            `json:"name,omitempty"`
+	Kind          string            `json:"kind,omitempty"`
+	Version       string            `json:"version,omitempty"`
+	Values        map[string]string `json:"values"`
+	Refs          references        `json:"refs,omitempty"`
+	Argv          []string          `json:"argv,omitempty"`
+	Cwd           string            `json:"cwd,omitempty"`
+	Port          int               `json:"port,omitempty"`
+	Access        string            `json:"access,omitempty"`
+	BucketMode    string            `json:"bucketMode,omitempty"`
+	Names         []string          `json:"names,omitempty"`
+	TTL           int               `json:"ttl,omitempty"`
+	NewName       string            `json:"newName,omitempty"`
+	UntilShutdown bool              `json:"untilShutdown,omitempty"`
 }
 type summary struct {
 	Name, Kind, Version, Access, Group, BucketMode string
@@ -90,15 +94,17 @@ type runtimeInfo struct {
 	ID, Name, Kind, Access, Source string
 	Port, Connections              int
 	Expires                        int64
+	UntilShutdown                  bool
 	Sessions                       []string
 }
 type reply struct {
-	Error       string
-	Profiles    []summary
-	ProfileRefs references
-	Running     []runtimeInfo
-	Locked      bool
-	Env         map[string]string
+	Error             string
+	Profiles          []summary
+	ProfileRefs       references
+	Running           []runtimeInfo
+	Locked            bool
+	HasRunningProxies bool
+	Env               map[string]string
 }
 type client func(request) (reply, error)
 
@@ -164,12 +170,13 @@ func cli(args []string, send client) error {
 		if len(rest) == 1 {
 			return status(domain+" "+op, rest[0], send)
 		}
-	case "secret add", "secret update", "secret remove", "proxy add", "proxy update", "proxy remove":
+	case "secret add", "secret update", "secret remove", "proxy add", "proxy update", "proxy remove", "proxy rename":
 		if len(rest) > 0 {
 			return edit(domain, op, rest, send, readHidden)
 		}
 	case "proxy start", "proxy restart":
 		q := request{Action: op, TTL: 1800}
+		durationSet := false
 		if op == "restart" {
 			q.Access = "loopback"
 		}
@@ -177,6 +184,16 @@ func cli(args []string, send client) error {
 			if !strings.HasPrefix(rest[i], "-") {
 				q.Names = append(q.Names, rest[i])
 				continue
+			}
+			if rest[i] == "--ttl" || rest[i] == "--until-shutdown" {
+				if durationSet {
+					return errors.New(locale.Text("请只指定一次 --ttl 或 --until-shutdown", "Specify --ttl or --until-shutdown only once"))
+				}
+				durationSet = true
+				if rest[i] == "--until-shutdown" {
+					q.TTL, q.UntilShutdown = 0, true
+					continue
+				}
 			}
 			if i+1 >= len(rest) {
 				return usage
@@ -217,6 +234,21 @@ func cli(args []string, send client) error {
 	return usage
 }
 
+func expiryLabel(p runtimeInfo) string {
+	continuous := locale.Text("持续运行", "Continuous")
+	if p.Expires == 0 {
+		if p.UntilShutdown {
+			return continuous
+		}
+		return "-"
+	}
+	end := time.Unix(p.Expires, 0).Local().Format("15:04:05")
+	if p.UntilShutdown {
+		return continuous + locale.Text(" · 最早到期 ", " · First expiry ") + end
+	}
+	return end
+}
+
 func status(view, name string, send client) error {
 	r, err := send(request{Action: "status"})
 	if err != nil {
@@ -227,6 +259,9 @@ func status(view, name string, send client) error {
 			return errors.New(locale.Text("服务已锁定，请先执行 mkms unlock", "The service is locked. Run mkms unlock first"))
 		}
 		fmt.Println(locale.Text("MacKMS 已锁定", "MacKMS is locked"))
+		if r.HasRunningProxies {
+			fmt.Println(locale.Text("代理仍在运行。执行 mkms lock 可停止全部代理。", "Proxies are still running. Use mkms lock to stop all proxies."))
+		}
 		return nil
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
@@ -246,7 +281,7 @@ func status(view, name string, send client) error {
 					fmt.Fprintf(w, "%s\t%s\n", id, p.Name)
 				}
 			} else {
-				fmt.Fprintf(w, "%s\t%s\t127.0.0.1:%d\t%s\t%s\t%d\t%s\n", p.Name, p.Kind, p.Port, p.Access, p.Source, p.Connections, time.Unix(p.Expires, 0).Local().Format("15:04:05"))
+				fmt.Fprintf(w, "%s\t%s\t127.0.0.1:%d\t%s\t%s\t%d\t%s\n", p.Name, p.Kind, p.Port, p.Access, p.Source, p.Connections, expiryLabel(p))
 			}
 		}
 	default:
@@ -305,6 +340,9 @@ func edit(domain, op string, args []string, send client, read func(string) (stri
 	if !validAlias(q.Name) {
 		return errors.New(locale.Text("无效别名", "Invalid alias"))
 	}
+	if op == "rename" && (domain != "proxy" || len(args) != 2 || !validAlias(args[1]) || args[1] == q.Name) {
+		return errors.New(locale.Text("请指定旧别名和不同的新别名", "Specify the old alias and a different new alias"))
+	}
 	fields := []string{"token"}
 	if op != "add" {
 		r, err := send(request{Action: "status"})
@@ -323,6 +361,14 @@ func edit(domain, op string, args []string, send client, read func(string) (stri
 		if q.Version == "" {
 			return errors.New(locale.Text("没有对应配置", "Configuration not found"))
 		}
+	}
+	if op == "rename" {
+		_, err := send(request{Action: "rename-proxy", Name: q.Name, NewName: args[1], Version: q.Version})
+		if err == nil {
+			fmt.Println(locale.Text("已重命名", "Renamed"), q.Name, "→", args[1])
+			fmt.Println(locale.Text("请同步更新项目配置和 proxy:// 引用。", "Update project files and proxy:// references."))
+		}
+		return err
 	}
 	if op == "remove" {
 		if len(args) != 1 {
@@ -379,8 +425,14 @@ func edit(domain, op string, args []string, send client, read func(string) (stri
 		if op == "add" && q.Port == 0 {
 			q.Port = spec.DefaultPort
 		}
-		if !ok || q.Port < 1024 || q.Port > 65535 || !spec.Supports(q.Access) {
-			return errors.New(locale.Text("请指定合法的 --type、--port 和访问策略", "Specify a valid --type, --port and access policy"))
+		if !ok {
+			return errors.New(locale.Text("请用 --type 指定支持的代理类型", "Specify a supported proxy type with --type"))
+		}
+		if q.Port < 1024 || q.Port > 65535 {
+			return errors.New(locale.Text("本地端口应为 1024 到 65535", "Enter a local port from 1024 to 65535"))
+		}
+		if !spec.Supports(q.Access) {
+			return errors.New(locale.Text("此代理不支持所选访问策略", "This proxy does not support the selected access policy"))
 		}
 		// Policy-only updates keep the existing upstream values in the daemon.
 		fields = nil
@@ -432,6 +484,13 @@ func edit(domain, op string, args []string, send client, read func(string) (stri
 		}
 	}
 	_, err := send(q)
+	// Older agents report one combined error even after all three local checks passed.
+	if domain == "proxy" && err != nil {
+		switch err.Error() {
+		case "代理类型、本地端口或访问策略无效", "Invalid proxy type, local port or access policy.":
+			return errors.New(locale.Text("请打开 MacKMS，更新后台服务后重试", "Open MacKMS, update the background service and retry"))
+		}
+	}
 	if err == nil {
 		fmt.Println(locale.Text("已保存", "Saved"), q.Name)
 	}

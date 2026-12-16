@@ -396,17 +396,21 @@ func handle(w *core.Runtime, c net.Conn, address string, ports brokerSet) {
 	defer up.Close()
 	var versions kmsg.ApiVersionsResponse
 	if exchange(up, &kmsg.ApiVersionsRequest{}, &versions) != nil || versions.ErrorCode != 0 {
+		w.Trace(c).Log("kafka.negotiation_failed")
 		return
 	}
 	offered, allow := negotiate(versions.ApiKeys, w.Config.Access == "session")
 	if w.Config.Access == "session" && localKafkaAuth(w, c, offered) != nil {
+		w.Trace(c).Log("kafka.local_auth_failed")
 		return
 	}
 	if remoteAuth(up, w.Config.Values) != nil {
+		w.Trace(c).Log("kafka.upstream_auth_failed")
 		return
 	}
 	c.SetDeadline(time.Time{})
 	up.SetDeadline(time.Time{})
+	w.Trace(c).Log("kafka.ready")
 	cancelled := w.Sessions.Context(c).Done()
 	// Preserve request order including pipelined requests. Acks=0 has no
 	// response, so never enqueue it. Use the response correlation ID as a check.
@@ -437,6 +441,7 @@ func handle(w *core.Runtime, c net.Conn, address string, ports brokerSet) {
 		h, err := header(b)
 		api, ok := allow[h.key]
 		if err != nil || !ok || (h.key != 18 && (h.version < api.MinVersion || h.version > api.MaxVersion)) || h.key == 17 || h.key == 36 {
+			w.Trace(c).Log("kafka.request_rejected")
 			return
 		}
 		expect := true
@@ -447,8 +452,14 @@ func handle(w *core.Runtime, c net.Conn, address string, ports brokerSet) {
 			}
 			expect = req.(*kmsg.ProduceRequest).Acks != 0
 		}
-		if h.key != 18 && writeFrame(up, b) != nil {
-			return
+		if h.key != 18 {
+			if writeFrame(up, b) != nil {
+				w.Trace(c).Log("kafka.forward_failed")
+				return
+			}
+			if trace := w.Trace(c); trace.Enabled() {
+				trace.Log("kafka.forward", "api_key", h.key, "bytes", len(b), "reply", expect)
+			}
 		}
 		if expect {
 			select {

@@ -83,12 +83,15 @@ func (g *Gateway) Serve(l net.Listener) {
 // exposed here. Rebuild each outbound request from allowed fields only.
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	conn, _ := r.Context().Value(connKey{}).(net.Conn)
+	trace := g.worker.Trace(conn)
 	if conn == nil || r.Host != conn.LocalAddr().String() || r.URL.IsAbs() || r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") != "" ||
 		!g.worker.Sessions.Authorize(conn, "", r.Header.Get("X-KMS-Session")) {
+		trace.Log("object.local_rejected")
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
 	if !g.expires.IsZero() && !time.Now().Before(g.expires) {
+		trace.Log("object.expired")
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -98,6 +101,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	bucket, rawKey, _ := strings.Cut(path, "/")
 	key, err := url.PathUnescape(rawKey)
 	if !ok || bucket != g.clientBucket || err != nil || !allowedOSS(r, key) || !plainPayload(r) {
+		trace.Log("object.request_rejected")
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -110,6 +114,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	out, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), r.Body)
 	if err != nil {
+		trace.Log("object.request_invalid")
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -120,15 +125,19 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := g.sign(out, key); err != nil {
+		trace.Log("object.sign_failed")
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
+	trace.Log("object.forward", "method", r.Method, "list", key == "", "bytes", r.ContentLength)
 	resp, err := g.Transport.RoundTrip(out)
 	if err != nil {
+		trace.TransportError("object.forward_failed", err)
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
+	trace.Log("object.response", "status", resp.StatusCode, "bytes", resp.ContentLength)
 	if resp.StatusCode >= 300 && resp.StatusCode != 304 {
 		if resp.StatusCode < 400 {
 			w.WriteHeader(http.StatusBadGateway)
@@ -145,6 +154,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if g.rewriteList && key == "" && resp.StatusCode == 200 {
 		dst := &listWriter{w: w}
 		if err := writeList(dst, resp.Body); err != nil {
+			trace.Log("object.list_failed")
 			if dst.started {
 				// A successful status is already on the wire. Do not finish a
 				// truncated XML page as a successful chunked response.
@@ -159,7 +169,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", n)
 	}
 	w.WriteHeader(resp.StatusCode)
-	io.Copy(w, resp.Body)
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		trace.TransportError("object.copy_failed", err)
+	}
 }
 
 // net/http removes the HTTP transfer framing, but not the AWS payload

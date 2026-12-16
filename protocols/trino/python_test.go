@@ -19,12 +19,23 @@ func TestPythonClient(t *testing.T) {
 	if python == "" {
 		t.Skip("set TRINO_TEST_PYTHON to a Python interpreter with trino >= 0.340.0")
 	}
-	for _, mode := range []string{"basic", "session"} {
+	for _, mode := range []string{"basic", "session", "policy"} {
 		t.Run(mode, func(t *testing.T) {
 			var calls atomic.Int32
-			f := startProxy(t, "PASSWORD", func(w http.ResponseWriter, req *http.Request) {
+			var policy policyFunc
+			if mode == "policy" {
+				policy = func(_ context.Context, input any) (bool, error) {
+					info := input.(statementInfo)
+					return info.Operation == "select" && (len(info.Tables) == 0 ||
+						len(info.Tables) == 1 && info.Tables[0] == "hive.sales.订单"), nil
+				}
+			}
+			f := startProxyWithPolicy(t, "PASSWORD", true, policy, func(w http.ResponseWriter, req *http.Request) {
 				servePythonQuery(t, w, req, calls.Add(1))
 			})
+			if mode == "policy" {
+				f.debug(t, "detail")
+			}
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, python, "-I", "-B", "testdata/client.py", strconv.Itoa(f.r.Config.Port), mode)

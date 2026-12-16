@@ -4,10 +4,114 @@ import SwiftUI
 // Render only views created by this process. No service, user preferences,
 // accessibility automation, screenshots of the desktop, or live records.
 @main @MainActor struct UILayoutTests {
-  static func main() throws {
+  static func main() async throws {
     _ = NSApplication.shared
     for language in [AppLanguage.chinese, .english] {
-      try AppLanguage.$current.withValue(language) { try check(language) }
+      try await AppLanguage.$current.withValue(language) {
+        try await checkProxyDraft(language)
+        try check(language)
+      }
+    }
+  }
+
+  private static func checkProxyDraft(_ language: AppLanguage) async throws {
+    try checkSQLInterceptor()
+    let name = "orders"
+    var saves = [Request]()
+    let manager = Manager(serviceStatus: { .enabled }, expectedBuild: nil, request: { q, _ in
+      guard q.action == "save" else { return Reply(locked: false) }
+      saves.append(q)
+      return saves.count < 3 ? Reply(error: "fixture") : Reply()
+    })
+    var draft = ProxyDraft(EditItem(original: nil, kind: "trino"))
+    func checkIssue(_ label: String, alias: String = "orders", profiles: [Summary] = []) throws {
+      do {
+        _ = try draft.request(name: alias, profiles: profiles)
+        preconditionFailure("Invalid proxy draft was accepted")
+      } catch let failure as Failure {
+        precondition(failure.message.contains(label))
+      }
+    }
+    precondition(draft.entries == ["auth": "PASSWORD"])
+    try checkIssue(language == .chinese ? "别名" : "alias", alias: "")
+    draft.port = "1023"
+    try checkIssue("1024")
+    draft.port = "18082"
+    draft.access = "loopback"
+    try checkIssue(language == .chinese ? "访问策略" : "access policy")
+    draft.access = "session"
+    let host = language == .chinese ? "上游主机" : "Upstream Host"
+    try checkIssue(host)
+    draft.entries["host"] = "https://coordinator.example.test"
+    try checkIssue(host)
+    draft.entries["host"] = "coordinator.example.test"
+    draft.entries["username"] = "fixture"
+    try checkIssue(language == .chinese ? "密码或 JWT" : "Password or JWT")
+    draft.entries["password"] = "fixture"
+    draft.entries["auth"] = "JWT"
+    let first = try draft.request(name: name, profiles: [])
+    precondition(first.values?["port"] == "8443" && first.values?["auth"] == "JWT")
+    for _ in 0..<2 {
+      let request = try draft.request(name: name, profiles: manager.profiles)
+      let saved = await manager.perform(request)
+      precondition(!saved && !manager.busy && manager.failure == "fixture")
+      precondition(request.values == first.values)
+      manager.failure = nil
+    }
+    // Discard the failed draft, switch protocols, then reuse the same alias.
+    draft = ProxyDraft(EditItem(original: nil, kind: "redis"))
+    precondition(draft.entries.isEmpty)
+    draft = ProxyDraft(EditItem(original: nil, kind: "trino"))
+    precondition(draft.entries == ["auth": "PASSWORD"])
+    try checkIssue(host)
+    draft.entries["host"] = "other.example.test"
+    draft.entries["username"] = "new-user"
+    draft.entries["password"] = "new-password"
+    let retry = try draft.request(name: name, profiles: manager.profiles)
+    let saved = await manager.perform(retry)
+    precondition(saved && saves.count == 3 && saves.allSatisfy { $0.name == name })
+    precondition(retry.values?["auth"] == "PASSWORD" && retry.values?["password"] == "new-password")
+    let old = Profile(name: name, kind: "trino", values: first.values!, port: 18082, access: "session").summary
+    try checkIssue(language == .chinese ? "别名" : "alias", profiles: [old])
+    try checkIssue(language == .chinese ? "本地端口" : "local port", alias: "new", profiles: [old])
+    draft = ProxyDraft(EditItem(original: old, kind: old.kind))
+    precondition(draft.entries.isEmpty && draft.retained("auth"))
+    draft.entries["password"] = "replacement"
+    let rotation = try draft.request(name: name, profiles: [old])
+    precondition(rotation.version == old.version && rotation.values == ["password": "replacement"])
+  }
+
+  private static func checkSQLInterceptor() throws {
+    let fm = FileManager.default
+    let dir = URL(fileURLWithPath: "build").appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: dir) }
+    let script = dir.appendingPathComponent("policy.py")
+    let src = Data("def intercept(ctx): return False".utf8)
+    try src.write(to: script)
+    var p = Profile(name: "fixture", kind: "trino", values: [:], port: 18082, access: "session")
+    var settings = ConnectionDraft(p.summary)
+    let choice = try SQLInterceptor.read("policy.py", in: dir)
+    settings.interceptor = choice
+    let selected = try settings.request(profiles: [], scripts: dir)
+    precondition(selected.interceptor == "policy.py" && selected.interceptorSHA256?.count == 64)
+    p.interceptor = selected.interceptor
+    p.interceptorSHA256 = selected.interceptorSHA256
+    try Data("def intercept(ctx): return True".utf8).write(to: script)
+    precondition((try? settings.request(profiles: [], scripts: dir)) == nil)
+    settings = ConnectionDraft(p.summary)
+    settings.port = "19000"
+    let portOnly = try settings.request(profiles: [], scripts: dir)
+    precondition(portOnly.interceptor == nil && portOnly.interceptorSHA256 == nil)
+    settings.interceptor = try SQLInterceptor.read("policy.py", in: dir)
+    let refreshed = try settings.request(profiles: [], scripts: dir)
+    precondition(refreshed.interceptorSHA256 != choice.digest && refreshed.interceptor == "policy.py")
+    settings.interceptor = nil
+    let disabled = try settings.request(profiles: [], scripts: dir)
+    precondition(disabled.interceptor == "" && disabled.interceptorSHA256 == nil)
+    try fm.createSymbolicLink(at: dir.appendingPathComponent("link.py"), withDestinationURL: script)
+    for name in ["link.py", "../policy.py", "policy", "a/b.py", "a.py\n"] {
+      precondition((try? SQLInterceptor.read(name, in: dir)) == nil)
     }
   }
 
@@ -22,9 +126,15 @@ import SwiftUI
         EnvironmentMapping(path: "dev/billing", field: "token", variable: "BILLING_TOKEN"),
         EnvironmentMapping(path: "dev/maps", field: "api_key", variable: "MAPS_API_KEY"),
       ])
-    let manager = Manager(serviceStatus: { .enabled }) { _, _ in
-      Reply(profiles: profiles, locked: false, environments: [env])
-    }
+    let manager = Manager(serviceStatus: { .enabled }, request: { q, _ in
+      if q.action == "debug" {
+        return Reply(debug: DebugSnapshot(mode: .detail, lines: [
+          "2026-01-01 08:00:00.000 connection.open conn=1",
+          "2026-01-01 08:00:00.450 trino.sql conn=1 sql=\"SELECT 1\"",
+        ]))
+      }
+      return Reply(profiles: profiles, locked: false, environments: [env])
+    })
     manager.connected = true
     manager.profiles = profiles
     manager.environments = [env]
@@ -139,6 +249,31 @@ import SwiftUI
     precondition(trial.sample("pre").body.isEmpty)
     precondition(trial.sample("post").body.contains("token"))
     try render(EnvironmentProfiles(copy: { _ in }), "profile", 585, 425, false)
+    var proxy = Profile(name: "orders", kind: "http", values: [:], port: 18081, access: "session",
+                        http: HTTPConfig(group: "apps"))
+    let edit = EditItem(original: proxy.summary, kind: proxy.kind)
+    precondition(edit.aliasIssue("bad/name", profiles: []) != nil)
+    precondition(edit.aliasIssue("orders-new", profiles: []) == nil)
+    precondition(edit.aliasIssue("orders", profiles: [proxy.summary]) == nil)
+    try render(RenameProxySheet(proxy: proxy.summary), "rename-proxy", 430, 230, false)
+    let live = RuntimeInfo(
+      id: "fixture", name: "analytics", kind: "trino", port: 18082, access: "session",
+      connections: 1, source: "test", started: 1, expires: 2, sessions: [], debugMode: .detail)
+    manager.running = [live]
+    try render(DebugLogSheet(proxy: live), "debug-log", 720, 460, false)
+    manager.running = []
+    for kind in ["redis", "http"] {
+      proxy = Profile(name: "example", kind: kind, values: [:], port: 18082,
+                      access: kind == "redis" ? "loopback" : "session")
+      let options = ProxyDuration.allCases.map { $0.start(proxy.summary) }
+      precondition(options.map(\.ttl) == [1800, 3600, 28800, nil])
+      precondition(options.last?.untilShutdown == true && options.dropLast().allSatisfy { $0.untilShutdown == nil })
+      if kind == "redis" {
+        precondition(options.allSatisfy { $0.action == "start" && $0.names == [proxy.name] && $0.access == "loopback" })
+      } else {
+        precondition(options.allSatisfy { $0.action == "start-local" && $0.name == proxy.name && $0.version == proxy.version })
+      }
+    }
     try render(ConfigurationSheet(item: EditItem(original: nil, kind: "")), "protocols", 490, 620, false)
     try render(
       HTTPTrialView(trial: HTTPTrial(domain: host, route: route, mode: "pre")), "trial", 665, 640,
@@ -158,7 +293,18 @@ import SwiftUI
                       port: spec.defaultPort, access: "session")
       if spec.id == "http" { p.http = HTTPConfig(group: "apps") }
       try render(ConnectionSettings(proxy: p.summary, copy: { _ in }),
-                 "connection-\(spec.id)", 510, 505, false)
+                 "connection-\(spec.id)", 540, 565, false)
+      var settings = ConnectionDraft(p.summary)
+      settings.port = "1023"
+      precondition((try? settings.request(profiles: [])) == nil)
+      settings.port = "12345"
+      let portOnly = try settings.request(profiles: [])
+      precondition(portOnly.port == 12345 && portOnly.localLogin == nil && portOnly.values == nil)
+      let peer = Profile(name: "peer", kind: spec.id, values: [:], port: 12345, access: "session")
+      precondition((try? settings.request(profiles: [peer.summary])) == nil)
+      settings.login = login
+      let create = try settings.request(profiles: [])
+      precondition(create.localLogin == login && create.action == "update-connection" && create.port == 12345)
       if spec.id == "trino" {
         precondition(LocalLogin(username: user, password: "a b").issue(for: spec.id) != nil)
         precondition(LocalLogin(username: user, password: "口令").issue(for: spec.id) != nil)
@@ -176,10 +322,32 @@ import SwiftUI
         precondition(p.summary.bucketMode == .original)
       }
       p.localLogin = login
+      settings = ConnectionDraft(p.summary)
+      precondition(settings.login.password.isEmpty && (try? settings.request(profiles: [])) == nil)
+      if !user.isEmpty {
+        settings.login.username = "changed"
+        let rename = try settings.request(profiles: [])
+        precondition(rename.localLogin == LocalLogin(username: "changed") && rename.port == nil)
+        settings.login.username = user
+      }
+      settings.login.password = "changed"
+      let rotate = try settings.request(profiles: [])
+      precondition(rotate.localLogin == LocalLogin(username: user, password: "changed"))
+      precondition(rotate.port == nil && rotate.access == nil && rotate.bucketMode == nil)
+      if spec.accessModes.contains("loopback") {
+        settings.access = "loopback"
+        let switched = try settings.request(profiles: [])
+        precondition(switched.access == "loopback" && switched.localLogin == nil)
+      }
       let summary = try JSONEncoder().encode(p.summary)
       precondition(p.summary.localUsername == user && !String(decoding: summary, as: UTF8.self).contains(login.password))
       try render(ConnectionSettings(proxy: p.summary, copy: { _ in }),
-                 "connected-\(spec.id)", 510, 505, true)
+                 "connected-\(spec.id)", 540, 565, true)
+      if spec.id == "redis" {
+        p.localLogin = nil
+        p.access = "loopback"
+        try render(ConnectionSettings(proxy: p.summary, copy: { _ in }), "connection-loopback", 540, 565, false)
+      }
     }
     print("SwiftUI OK · \(language.rawValue) · 760 / 940 / 1280 pt, light and dark, Profile, secrets, Redis, Trino and simulation")
   }

@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/machms/mackms/internal/core"
 	"github.com/machms/mackms/protocols/internal/objectstore"
@@ -48,6 +50,49 @@ func TestS3(t *testing.T) {
 			testS3Routes(t, tc.mode, tc.bucket, tc.other)
 		})
 	}
+}
+
+func TestUntilStoppedGrantHonorsSTSExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := core.New(core.Profile{Kind: "s3", Access: "session", Values: map[string]string{
+			"endpoint": "objects.example", "region": "us-east-1", "bucket": "test-bucket",
+			"ak": "test-ak", "sk": "test-secret", "token": "test-sts",
+			"expires": time.Now().Add(time.Hour).Format(time.RFC3339),
+		}})
+		defer w.Close()
+		g, err := gateway(w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, peer := net.Pipe()
+		defer peer.Close()
+		if !w.Grant(core.Grant{ID: "local", Secret: "fixed", Expires: 0}) || !w.Sessions.Track(c) {
+			t.Fatal("could not start fixed grant")
+		}
+		hits := 0
+		g.Transport = transportFunc(func(*http.Request) (*http.Response, error) {
+			hits++
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})
+		request := func() int {
+			req := httptest.NewRequest("GET", "/test-bucket/item", nil)
+			req.Host = c.LocalAddr().String()
+			req.Header.Set("X-KMS-Session", "fixed")
+			rec := httptest.NewRecorder()
+			g.ServeHTTP(rec, req.WithContext(objectstore.ConnContext(req.Context(), c)))
+			return rec.Code
+		}
+		if request() != http.StatusOK {
+			t.Fatal("fresh STS rejected")
+		}
+		time.Sleep(time.Hour)
+		if request() != http.StatusForbidden || hits != 1 {
+			t.Fatal("expired STS reached upstream despite local grant remaining valid")
+		}
+		if _, err := gateway(w); err == nil {
+			t.Fatal("accepted expired STS on restart")
+		}
+	})
 }
 
 func testS3Routes(t *testing.T, mode, bucket, other string) {

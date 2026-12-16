@@ -68,23 +68,24 @@ struct Vault {
     }.sorted { $0.name < $1.name }
   }
 
-  func save(_ profile: Profile, creating: Bool) throws {
-    var q = query(profile.name)
+  func save(_ profile: Profile, replacing original: String?) throws {
     let data = try JSONEncoder().encode(profile)
     let metadata = try JSONEncoder().encode(profile.summary)
     guard profile.bindings == nil, profile.socket == nil, profile.relay == nil,
       profile.router == nil,
       data.count <= (profile.kind == "http" ? 96 : 12) * 1024
     else { throw Failure(L("条目过大或含运行时数据", "The entry is too large or contains runtime data.")) }
-    if creating {
+    if let original {
+      // Rename the account and replace both copies of the name in a single Keychain operation.
+      var changes: [CFString: Any] = [kSecValueData: data, kSecAttrGeneric: metadata]
+      if original != profile.name { changes[kSecAttrAccount] = profile.name }
+      try checked(SecItemUpdate(query(original) as CFDictionary, changes as CFDictionary))
+    } else {
+      var q = query(profile.name)
       q[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
       q[kSecValueData] = data
       q[kSecAttrGeneric] = metadata
       try checked(SecItemAdd(q as CFDictionary, nil))
-    } else {
-      try checked(
-        SecItemUpdate(
-          q as CFDictionary, [kSecValueData: data, kSecAttrGeneric: metadata] as CFDictionary))
     }
   }
 

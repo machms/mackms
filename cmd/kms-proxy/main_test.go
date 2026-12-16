@@ -61,3 +61,52 @@ func TestControlPipe(t *testing.T) {
 	}
 	reopened.Close()
 }
+
+func TestDebugControlFraming(t *testing.T) {
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+	input := fmt.Sprintf(`{"kind":"redis","access":"session","port":%d,"values":{"host":"localhost","port":"1","password":"sample-upstream"}}
+{"action":"debug","mode":"read"}
+{"action":"debug","mode":"basic"}
+{"action":"grant","id":"one","secret":"local-only"}
+{"action":"debug","mode":"detail","kind":"trino"}
+{"action":"debug","mode":"invalid"}
+{"action":"debug","mode":"clear"}
+{"action":"debug","mode":"off"}
+{"action":"status"}
+`, port)
+	var out bytes.Buffer
+	run(strings.NewReader(input), &out)
+	read := func() uint32 {
+		t.Helper()
+		var n uint32
+		if err := binary.Read(&out, binary.BigEndian, &n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	reply := func(mode string) {
+		t.Helper()
+		want := `{"mode":"` + mode + `","lines":[]}`
+		if int(read()) != len(want) || string(out.Next(len(want))) != want {
+			t.Fatal("unexpected debug frame", mode)
+		}
+	}
+	if read() != 0 {
+		t.Fatal("startup failed")
+	}
+	reply("off")
+	reply("basic")
+	if read() != 0 || read() != failure || read() != failure {
+		t.Fatal("grant or invalid debug command response")
+	}
+	reply("basic")
+	reply("off")
+	if read() != 0 || out.Len() != 0 {
+		t.Fatal("debug affected the following status counter")
+	}
+}

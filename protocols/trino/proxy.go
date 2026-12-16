@@ -16,6 +16,7 @@ import (
 
 	"github.com/machms/mackms/internal/core"
 	"github.com/machms/mackms/internal/locale"
+	"github.com/machms/mackms/protocols/internal/interceptor"
 )
 
 const (
@@ -25,15 +26,31 @@ const (
 
 type connKey struct{}
 
+type policyFunc func(context.Context, any) (bool, error)
+
 type gateway struct {
 	r                *core.Runtime
 	local, authority string
 	upstream         *http.Transport
 	queries          queryTable
 	reading          chan struct{}
+	policy           policyFunc
+	checking         chan struct{}
 }
 
 func Start(r *core.Runtime, l net.Listener) error {
+	var policy policyFunc
+	if r.Config.Interceptor != "" {
+		plugin, err := interceptor.Load("trino", r.Config.Interceptor)
+		if err != nil || plugin.SHA256() != r.Config.InterceptorSHA256 {
+			return errors.New("invalid or changed Trino interceptor")
+		}
+		policy = plugin.Allow
+	}
+	return start(r, l, policy)
+}
+
+func start(r *core.Runtime, l net.Listener, policy policyFunc) error {
 	v := r.Config.Values
 	if r.Config.Access != "session" || len(v["host"]) > 253 ||
 		(v["auth"] == "JWT" && strings.IndexFunc(v["password"], func(c rune) bool { return c < 33 || c > 126 }) >= 0) {
@@ -58,8 +75,10 @@ func Start(r *core.Runtime, l net.Listener) error {
 			IdleConnTimeout:        60 * time.Second,
 			DisableCompression:     true,
 		},
-		queries: queryTable{active: make(map[string]*query)},
-		reading: make(chan struct{}, 4),
+		queries:  queryTable{active: make(map[string]*query)},
+		reading:  make(chan struct{}, 4),
+		policy:   policy,
+		checking: make(chan struct{}, 4),
 	}
 	r.Revoked = func(id string) {
 		g.queries.revoke(id)
@@ -130,7 +149,7 @@ func copyFields(dst, src http.Header, fields []string) {
 	}
 }
 
-func (g *gateway) forward(ctx context.Context, r *http.Request, path string) (*http.Response, error) {
+func (g *gateway) forward(ctx context.Context, r *http.Request, path string, trace core.DebugCapture) (*http.Response, error) {
 	var sql io.Reader
 	if r.Method == http.MethodPost {
 		sql = r.Body
@@ -151,6 +170,11 @@ func (g *gateway) forward(ctx context.Context, r *http.Request, path string) (*h
 			out.Header.Set(name, v[field])
 		}
 	}
+	if sql != nil && (g.policy != nil || trace.Detail()) {
+		if err := g.inspect(ctx, out, r, trace); err != nil {
+			return nil, err
+		}
+	}
 	out.Header.Set("X-Trino-User", v["username"])
 	if v["auth"] == "JWT" {
 		out.Header.Set("Authorization", "Bearer "+v["password"])
@@ -158,24 +182,33 @@ func (g *gateway) forward(ctx context.Context, r *http.Request, path string) (*h
 		out.SetBasicAuth(v["username"], v["password"])
 	}
 	// RoundTrip never follows redirects. Do not replay a SQL submission.
+	trace.Log("trino.forward", "method", r.Method)
 	return g.upstream.RoundTrip(out)
 }
 
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	conn, _ := r.Context().Value(connKey{}).(net.Conn)
+	trace := g.r.Trace(conn)
+	if trace.Enabled() {
+		started := time.Now()
+		defer func() { trace.Log("trino.complete", "duration", time.Since(started)) }()
+	}
 	grant, ok := g.authorize(r, conn)
 	if !ok || grant == "" {
+		trace.Log("trino.auth_failed")
 		reject(w, 42001, locale.Text("Trino 本地认证失败", "Trino local authentication failed"))
 		return
 	}
 	link, ok := g.queries.resolve(grant, r.Method, r.RequestURI)
 	if !ok || r.Method != http.MethodPost && r.ContentLength != 0 {
+		trace.Log("trino.invalid_link")
 		reject(w, 42002, locale.Text("查询地址无效或已过期", "Invalid or expired query link"))
 		return
 	}
 	if r.Method == http.MethodPost {
 		if !g.queries.reserve() {
+			trace.Log("trino.query_limit")
 			reject(w, 42006, locale.Text("Trino 查询数已达上限", "Too many active Trino queries"))
 			return
 		}
@@ -189,13 +222,27 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if session.Err() != nil {
 		return
 	}
-	res, err := g.forward(ctx, r, link.target)
+	res, err := g.forward(ctx, r, link.target, trace)
 	if err != nil {
+		switch err {
+		case errUnsupportedSQL:
+			reject(w, 42007, locale.Text("拦截器无法确认 SQL 操作或表名，请检查语句和默认库", "The interceptor could not resolve the SQL operation or tables. Check the statement and defaults."))
+			return
+		case errDeniedSQL:
+			reject(w, 42008, locale.Text("SQL 已被拦截规则拒绝", "The interceptor denied this SQL statement"))
+			return
+		case errPolicy:
+			reject(w, 42009, locale.Text("拦截脚本不可用或执行失败，未提交 SQL", "The interceptor was unavailable or failed. SQL was not submitted."))
+			return
+		}
+		trace.TransportError("trino.forward_failed", err)
 		reject(w, 42003, locale.Text("Trino 请求失败，请确认查询状态", "Trino request failed. Check the query status."))
 		return
 	}
 	defer res.Body.Close()
+	trace.Log("trino.response", "status", res.StatusCode)
 	invalid := func() {
+		trace.Log("trino.invalid_response")
 		reject(w, 42004, locale.Text("Trino 返回了无效或不支持的响应", "Invalid or unsupported Trino response"))
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 && res.StatusCode < 400 {
@@ -246,8 +293,13 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	localPath, ok := g.queries.advance(session, grant, link, result.links)
 	if !ok {
+		trace.Log("trino.expired")
 		reject(w, 42005, locale.Text("查询已失效或分页不一致", "Query expired or the page did not match"))
 		return
+	}
+	trace.Log("trino.page", "bytes", len(raw), "more", result.links.next != "")
+	if trace.Detail() && result.preview != nil {
+		g.logSample(trace, r, result.previewKey, result.preview)
 	}
 	copyFields(w.Header(), res.Header, responseFields)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

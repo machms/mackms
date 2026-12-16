@@ -231,7 +231,15 @@ func validRequestHeaders(h http.Header) bool {
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c, _ := r.Context().Value(connectionKey{}).(net.Conn)
 	h := r.Header
-	reject := func() { result(w, 41001, locale.Text("本地应用或会话无效", "Invalid local app or session")) }
+	var trace core.DebugCapture
+	if c != nil {
+		trace = g.r.Trace(c)
+	}
+	fail := func(code int, message string) {
+		trace.Log("http.error", "code", code)
+		result(w, code, message)
+	}
+	reject := func() { fail(41001, locale.Text("本地应用或会话无效", "Invalid local app or session")) }
 	if r.URL.IsAbs() || !strings.HasPrefix(r.RequestURI, "/") || len(h.Values("X-KMS-Session")) != 1 ||
 		r.Method != "GET" && r.Method != "POST" || len(r.Trailer) > 0 || !validRequestHeaders(h) {
 		reject()
@@ -267,7 +275,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	strip(h)
 	m, e := g.routes.match(r.Host, r.Method, r.RequestURI)
 	if e != nil {
-		result(w, 41002, e.Error())
+		fail(41002, e.Error())
 		return
 	}
 	t, finish, e := g.begin(r, m, id)
@@ -280,19 +288,19 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if m.r != nil {
 		if m.needsBody() {
 			if !unencoded(h) {
-				result(w, 41003, locale.Text("压缩正文不能使用模板", "Compressed request bodies cannot use templates"))
+				fail(41003, locale.Text("压缩正文不能使用模板", "Compressed request bodies cannot use templates"))
 				return
 			}
 			t.original, e = readLimited(r.Body, limit)
 			r.Body.Close()
 			if e != nil {
-				result(w, 41003, locale.Text("请求体无效或过大", "Invalid or oversized request body"))
+				fail(41003, locale.Text("请求体无效或过大", "Invalid or oversized request body"))
 				return
 			}
 		}
 		headers, raw, e := t.pre()
 		if e != nil {
-			result(w, 41004, locale.Text("请求检查或前置脚本执行失败", "Request validation or the Pre script failed"))
+			fail(41004, locale.Text("请求检查或前置脚本执行失败", "Request validation or the Pre script failed"))
 			return
 		}
 		r.Header = headers
@@ -312,9 +320,10 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	target, err := url.Parse(m.URL)
 	if err != nil {
-		result(w, 41002, locale.Text("输出路径无效", "Invalid output path"))
+		fail(41002, locale.Text("输出路径无效", "Invalid output path"))
 		return
 	}
+	trace.Log("http.forward", "method", r.Method, "matched", m.r != nil, "bytes", r.ContentLength)
 	post := false
 	proxy := httputil.ReverseProxy{
 		Transport: g.upstream, ErrorLog: log.New(io.Discard, "", 0),
@@ -326,6 +335,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			strip(p.Out.Header)
 		},
 		ModifyResponse: func(res *http.Response) error {
+			trace.Log("http.response", "status", res.StatusCode, "bytes", res.ContentLength)
 			post = true
 			strip(res.Header)
 			res.Trailer = nil
@@ -365,11 +375,12 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+		ErrorHandler: func(_ http.ResponseWriter, _ *http.Request, err error) {
 			if post {
-				result(w, 41005, locale.Text("响应处理失败，上游可能已执行", "Response processing failed. The upstream server may have processed the request."))
+				fail(41005, locale.Text("响应处理失败，上游可能已执行", "Response processing failed. The upstream server may have processed the request."))
 			} else {
-				result(w, 41006, locale.Text("无法完成上游请求", "Could not complete the upstream request"))
+				trace.TransportError("http.forward_failed", err)
+				fail(41006, locale.Text("无法完成上游请求", "Could not complete the upstream request"))
 			}
 		},
 	}

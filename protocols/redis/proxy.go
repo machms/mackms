@@ -128,6 +128,7 @@ func handle(w *core.Runtime, c net.Conn) {
 	}
 	args, user, pass, _, ok := firstCommand(first)
 	if !ok || !w.Sessions.Authorize(c, user, pass) {
+		w.Trace(c).Log("redis.local_auth_failed")
 		io.WriteString(c, "-NOAUTH local session required\r\n")
 		return
 	}
@@ -157,12 +158,14 @@ func forwardRedis(w *core.Runtime, c net.Conn, reader *bufio.Reader, up net.Conn
 			return
 		}
 		if reply, err := line(upstream); err != nil || reply != "+OK" {
+			w.Trace(c).Log("redis.upstream_setup_failed")
 			io.WriteString(c, "-ERR upstream authentication or selection failed\r\n")
 			return
 		}
 	}
 	up.SetDeadline(time.Time{})
 	c.SetDeadline(time.Time{})
+	w.Trace(c).Log("redis.ready")
 	if args == nil {
 		if _, err := io.WriteString(c, "+OK\r\n"); err != nil {
 			return
@@ -173,6 +176,7 @@ func forwardRedis(w *core.Runtime, c net.Conn, reader *bufio.Reader, up net.Conn
 		if args != nil {
 			switch strings.ToUpper(args[0]) {
 			case "AUTH", "RESET", "CLUSTER", "SENTINEL":
+				w.Trace(c).Log("redis.command_rejected")
 				return
 			case "HELLO":
 				_, _, _, hasAuth, ok := firstCommand(args)
@@ -181,7 +185,11 @@ func forwardRedis(w *core.Runtime, c net.Conn, reader *bufio.Reader, up net.Conn
 				}
 			}
 			if sendCommand(writer, args...) != nil {
+				w.Trace(c).Log("redis.forward_failed")
 				return
+			}
+			if trace := w.Trace(c); trace.Enabled() {
+				trace.Log("redis.forward", "arguments", len(args)-1)
 			}
 		}
 		var err error

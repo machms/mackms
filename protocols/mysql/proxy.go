@@ -41,7 +41,9 @@ func (s *mysqlSession) GetCredential(name string) (server.Credential, bool, erro
 	s.password = value
 	return server.Credential{Passwords: []string{value}, AuthPluginName: mysql.AUTH_NATIVE_PASSWORD}, found, nil
 }
-func (s *mysqlSession) OnAuthFailure(*server.Conn, error) {}
+func (s *mysqlSession) OnAuthFailure(*server.Conn, error) {
+	s.owner.Trace(s.local).Log("mysql.local_auth_failed")
+}
 
 func (s *mysqlSession) OnAuthSuccess(local *server.Conn) error {
 	if !s.owner.Sessions.Authorize(s.local, local.GetUser(), s.password) {
@@ -78,16 +80,19 @@ func (s *mysqlSession) OnAuthSuccess(local *server.Conn) error {
 		return c.SetCollation(collation.Name)
 	})
 	if err != nil {
+		s.owner.Trace(s.local).TransportError("mysql.upstream_handshake_failed", err)
 		return errors.New("upstream authentication failed")
 	}
 	// HasCapability on the go-mysql client reports requested optional bits.
 	// CapabilityString reports the negotiated intersection with the server.
 	eof := slices.Contains(strings.Split(remote.CapabilityString(), "|"), mysql.CapNames[mysql.CLIENT_DEPRECATE_EOF])
 	if eof != local.HasCapability(mysql.CLIENT_DEPRECATE_EOF) {
+		s.owner.Trace(s.local).Log("mysql.incompatible_upstream")
 		remote.Close()
 		return errors.New("incompatible upstream result format")
 	}
 	s.remote = remote
+	s.owner.Trace(s.local).Log("mysql.ready")
 	return nil
 }
 
@@ -131,10 +136,18 @@ func handle(w *core.Runtime, c net.Conn) {
 			mysql.COM_STMT_PREPARE, mysql.COM_STMT_EXECUTE, mysql.COM_STMT_FETCH, mysql.COM_STMT_CLOSE,
 			mysql.COM_STMT_RESET, mysql.COM_STMT_SEND_LONG_DATA, mysql.COM_RESET_CONNECTION:
 		default:
+			w.Trace(c).Log("mysql.command_rejected")
 			return // includes COM_CHANGE_USER and replication commands
 		}
 		up.ResetSequence()
-		if up.WritePacket(msg.Bytes()) != nil || command == mysql.COM_QUIT {
+		if up.WritePacket(msg.Bytes()) != nil {
+			w.Trace(c).Log("mysql.forward_failed")
+			return
+		}
+		if trace := w.Trace(c); trace.Enabled() {
+			trace.Log("mysql.forward", "command", command, "bytes", msg.Len()-4)
+		}
+		if command == mysql.COM_QUIT {
 			return
 		}
 	}

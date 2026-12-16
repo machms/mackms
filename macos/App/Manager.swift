@@ -31,10 +31,14 @@ func exchange(_ request: Request, team: String) -> Reply {
   @Published var failure: String?
   @Published var connected = false
   @Published var locked = false
+  @Published private(set) var proxiesWhileLocked = false
   @Published var busy = false
   @Published var status: SMAppService.Status = .notRegistered
+  @Published private(set) var needsServiceUpdate = false
   private let agent = SMAppService.agent(plistName: "kmsd.plist")
   private let serviceStatus: () -> SMAppService.Status
+  private let expectedBuild: String?
+  private let replaceService: () async throws -> Void
   private let request: (Request, String) async -> Reply
   private var refreshID: UUID?
   private var generation = 0
@@ -42,6 +46,8 @@ func exchange(_ request: Request, team: String) -> Reply {
 
   init(
     serviceStatus: (() -> SMAppService.Status)? = nil,
+    expectedBuild: String? = MacKMSVersion.serviceBuild,
+    replaceService: (() async throws -> Void)? = nil,
     request: @escaping (Request, String) async -> Reply = { q, team in
       guard team.range(of: "^[A-Z0-9]{10}$", options: .regularExpression) != nil else {
         return Reply(error: L("请使用已签名的 MacKMS.app", "Use a signed copy of MacKMS.app."))
@@ -53,6 +59,11 @@ func exchange(_ request: Request, team: String) -> Reply {
     }
   ) {
     self.serviceStatus = serviceStatus ?? { [agent] in agent.status }
+    self.expectedBuild = expectedBuild
+    self.replaceService = replaceService ?? { [agent] in
+      try await agent.unregister()
+      try agent.register()
+    }
     self.request = request
   }
   var team: String {
@@ -81,12 +92,34 @@ func exchange(_ request: Request, team: String) -> Reply {
     profiles = []
     environments = []
   }
+  // Only invoked after confirmation. Re-registering terminates existing sessions.
+  func updateService() async {
+    guard needsServiceUpdate, connected, !busy, !locked, serviceStatus() == .enabled else { return }
+    generation += 1
+    let epoch = generation
+    refreshID = nil
+    busy = true
+    failure = nil
+    do {
+      try await replaceService()
+    } catch {
+      guard generation == epoch else { return }
+      failure = L(
+        "后台服务更新失败。请从「应用程序」打开 MacKMS 并重新启用后台服务。",
+        "Could not update the background service. Open MacKMS from Applications and enable the service again.")
+    }
+    guard generation == epoch else { return }
+    busy = false
+    await refresh()
+  }
   func screenLocked() {
     generation += 1
     refreshID = nil
     busy = false
     locking = false
     locked = true
+    proxiesWhileLocked = false
+    needsServiceUpdate = false
     failure = nil
     clearLists()
   }
@@ -95,6 +128,7 @@ func exchange(_ request: Request, team: String) -> Reply {
     status = serviceStatus()
     guard status == .enabled else {
       connected = false
+      needsServiceUpdate = false
       clearLists()
       return
     }
@@ -106,13 +140,18 @@ func exchange(_ request: Request, team: String) -> Reply {
     connected = reply.error == nil
     if reply.locked == true {
       if !locked { screenLocked() }
+      proxiesWhileLocked = reply.hasRunningProxies == true
       return
     }
     guard connected else {
+      needsServiceUpdate = false
       clearLists()
       return
     }
     locked = false
+    proxiesWhileLocked = false
+    // Legacy agents did not identify their build. They may lack newer protocols.
+    needsServiceUpdate = expectedBuild != nil && reply.serviceBuild != expectedBuild
     profiles = reply.profiles ?? []
     environments = reply.environments ?? []
     running = reply.running ?? []
@@ -125,6 +164,23 @@ func exchange(_ request: Request, team: String) -> Reply {
       throw Failure(result.error ?? L("无法载入 HTTP 配置", "Could not load the HTTP configuration."))
     }
     return config
+  }
+
+  // Keep SQL and result previews out of published state and regular status polls.
+  func debug(_ id: String, command: DebugCommand) async throws -> DebugSnapshot {
+    let epoch = generation
+    let unavailable = Failure(L("代理未运行或实例已变更", "The proxy is no longer running or the instance has changed."))
+    func current() -> Bool {
+      connected && !locked && !locking && !needsServiceUpdate && generation == epoch
+        && running.contains { $0.id == id }
+    }
+    guard current(), !Task.isCancelled else { throw unavailable }
+    let result = await request(Request(action: "debug", name: id, debugMode: command), team)
+    guard current(), !Task.isCancelled else { throw unavailable }
+    guard let log = result.debug, result.error == nil else {
+      throw Failure(result.error ?? L("无法读取调试日志。", "Could not read the debug log."))
+    }
+    return log
   }
 
   func perform(_ q: Request) async -> Bool {
@@ -149,7 +205,18 @@ func exchange(_ request: Request, team: String) -> Reply {
     busy = false
     locking = false
     if let error = result.error {
-      failure = error
+      if q.action == "save", let kind = q.kind, let spec = proxySpecs[kind],
+        let port = q.port, (1024...65535).contains(port), let mode = q.access,
+        spec.accessModes.contains(mode),
+        ["代理类型、本地端口或访问策略无效", "Invalid proxy type, local port or access policy."].contains(error)
+      {
+        needsServiceUpdate = true
+        failure = L(
+          "后台服务未识别此配置。请关闭编辑窗口，点击「更新后台服务」后重试。",
+          "The service did not recognize this configuration. Close the editor, choose Update Service and retry.")
+      } else {
+        failure = error
+      }
       return false
     }
     if q.action == "lock" {

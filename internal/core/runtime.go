@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/machms/mackms/internal/catalog"
@@ -25,16 +26,18 @@ type Grant struct {
 }
 
 type Profile struct {
-	Name, Version string
-	HTTP          json.RawMessage
-	Bindings      map[string]string
-	Socket, Relay string
-	Router        bool
-	Kind          string
-	Port          int
-	Access        string
-	BucketMode    string `json:"bucketMode,omitempty"`
-	Values        map[string]string
+	Name, Version     string
+	HTTP              json.RawMessage
+	Bindings          map[string]string
+	Socket, Relay     string
+	Router            bool
+	Kind              string
+	Port              int
+	Access            string
+	BucketMode        string `json:"bucketMode,omitempty"`
+	Interceptor       string `json:"interceptor,omitempty"`
+	InterceptorSHA256 string `json:"interceptorSHA256,omitempty"`
+	Values            map[string]string
 }
 
 // StartFunc prepares all listeners synchronously and starts serving in the
@@ -44,6 +47,8 @@ type StartFunc func(*Runtime, net.Listener) error
 type Runtime struct {
 	Config    Profile
 	Sessions  *session.Manager
+	Debug     DebugLog
+	nextConn  atomic.Uint64
 	Roots     *x509.CertPool
 	Register  func(Grant) bool
 	Revoked   func(string)
@@ -66,6 +71,9 @@ func Open(cfg Profile, start StartFunc) (*Runtime, error) {
 		if _, ok := spec.Field("bucket"); !ok || (cfg.BucketMode != "original" && cfg.BucketMode != "alias") {
 			return nil, errors.New("invalid bucket mode")
 		}
+	}
+	if (cfg.Interceptor == "") != (cfg.InterceptorSHA256 == "") || cfg.Interceptor != "" && cfg.Kind != "trino" {
+		return nil, errors.New("invalid interceptor for protocol")
 	}
 	if cfg.Kind != "http" && (len(cfg.HTTP) != 0 && string(cfg.HTTP) != "null" || len(cfg.Bindings) != 0 || cfg.Socket != "" || cfg.Relay != "" || cfg.Router) {
 		return nil, errors.New("invalid HTTP fields for protocol")
@@ -179,6 +187,7 @@ func (r *Runtime) Close() {
 		return
 	}
 	r.closed = true
+	r.Debug.stop()
 	for _, timer := range r.expiry {
 		if timer != nil {
 			timer.Stop()
@@ -217,29 +226,36 @@ func (l *listener) Accept() (net.Conn, error) {
 			return nil, err
 		}
 		delay = 0
-		client := &connection{c, l.r.Sessions, time.Now().Add(catalog.HandshakeTimeout)}
+		client := &connection{Conn: c, runtime: l.r, id: l.r.nextConn.Add(1), started: time.Now()}
 		if l.r.Sessions.Track(client) {
+			l.r.Trace(client).Log("connection.open")
 			return client, nil
 		}
+		l.r.Debug.Log("connection.rejected")
 		c.Close()
 	}
 }
 
 type connection struct {
 	net.Conn
-	sessions  *session.Manager
-	handshake time.Time
+	runtime *Runtime
+	id      uint64
+	started time.Time
+	closed  atomic.Bool
 }
 
 func handshakeDeadline(c net.Conn) time.Time {
 	if client, ok := c.(*connection); ok {
-		return client.handshake
+		return client.started.Add(catalog.HandshakeTimeout)
 	}
 	return time.Now().Add(catalog.HandshakeTimeout)
 }
 
 func (c *connection) Close() error {
-	c.sessions.Untrack(c)
+	c.runtime.Sessions.Untrack(c)
+	if !c.closed.Swap(true) {
+		c.runtime.Trace(c).Log("connection.close", "elapsed_ms", time.Since(c.started).Milliseconds())
+	}
 	return c.Conn.Close()
 }
 
@@ -283,19 +299,24 @@ func UpstreamDialer(client net.Conn) func(context.Context, string, string) (net.
 }
 
 func (r *Runtime) DialTLS(client net.Conn, address string) (*tls.Conn, error) {
+	trace := r.Trace(client)
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
+		trace.Log("upstream.invalid_address")
 		return nil, err
 	}
 	ctx := r.Sessions.Context(client)
 	raw, err := UpstreamDialer(client)(ctx, "tcp", address)
 	if err != nil {
+		trace.TransportError("upstream.dial_failed", err)
 		return nil, err
 	}
 	conn := tls.Client(raw, r.TLSConfig(host))
 	if err := conn.HandshakeContext(ctx); err != nil {
+		trace.TransportError("upstream.tls_failed", err)
 		raw.Close()
 		return nil, err
 	}
+	trace.Log("upstream.tls_connected")
 	return conn, nil
 }

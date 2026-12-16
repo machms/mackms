@@ -37,6 +37,11 @@ func startProxy(t *testing.T, auth string, handler http.HandlerFunc) *fixture {
 
 func startProxyWithTrust(t *testing.T, auth string, trustCoordinator bool, handler http.HandlerFunc) *fixture {
 	t.Helper()
+	return startProxyWithPolicy(t, auth, trustCoordinator, nil, handler)
+}
+
+func startProxyWithPolicy(t *testing.T, auth string, trustCoordinator bool, policy policyFunc, handler http.HandlerFunc) *fixture {
+	t.Helper()
 	f := &fixture{}
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.hits.Add(1)
@@ -66,6 +71,9 @@ func startProxyWithTrust(t *testing.T, auth string, trustCoordinator bool, handl
 		r.Roots = x509.NewCertPool()
 		if trustCoordinator {
 			r.Roots.AddCert(upstream.Certificate())
+		}
+		if policy != nil {
+			return start(r, l, policy)
 		}
 		return Start(r, l)
 	})

@@ -88,7 +88,10 @@ private struct Dashboard: View {
   @State private var showProfiles = false
   @State private var edit: EditItem?
   @State private var connection: Summary?
+  @State private var rename: Summary?
+  @State private var diagnostics: RuntimeInfo?
   @State private var pending: Confirmation?
+  @State private var confirmServiceUpdate = false
   @State private var copied: String?
   @State private var clearCopy: Task<Void, Never>?
   private var current: Page { page ?? .active }
@@ -122,11 +125,6 @@ private struct Dashboard: View {
     }
     return access == "session" ? L("口令认证", "Password") : L("免密", "Passwordless")
   }
-  private func durationLabel(_ minutes: Int) -> String {
-    if minutes < 60 { return L("\(minutes) 分钟", "\(minutes) minutes") }
-    let hours = minutes / 60
-    return L("\(hours) 小时", hours == 1 ? "1 hour" : "\(hours) hours")
-  }
   private func connectionCount(_ count: Int) -> String {
     L("\(count) 条连接", count == 1 ? "1 connection" : "\(count) connections")
   }
@@ -150,8 +148,11 @@ private struct Dashboard: View {
   }
   private func clearDialogs() {
     pending = nil
+    confirmServiceUpdate = false
     edit = nil
     connection = nil
+    rename = nil
+    diagnostics = nil
     clearCopy?.cancel()
     copied = nil
     search = ""
@@ -167,19 +168,32 @@ private struct Dashboard: View {
             Circle().fill(available ? Color.green : Color.orange).frame(width: 7, height: 7)
             Text(serviceLabel).font(.callout)
             Spacer()
-            if available {
-              Button {
-                Task { _ = await model.perform(Request(action: "lock")) }
-              } label: {
-                Image(systemName: "lock")
-              }.buttonStyle(.plain)
-                .accessibilityLabel(L("锁定 MacKMS", "Lock MacKMS"))
-                .help(L("锁定并断开所有代理连接", "Lock MacKMS and disconnect all proxies"))
-            }
           }.padding()
         }
     } detail: {
       VStack(spacing: 0) {
+        if available && model.needsServiceUpdate {
+          HStack {
+            Label(
+              L("后台服务与当前应用版本不一致，部分代理可能不可用。",
+                "The service version differs from the app. Some proxies may be unavailable."),
+              systemImage: "exclamationmark.triangle")
+              .font(.callout).fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            Button(L("更新后台服务", "Update Service")) { confirmServiceUpdate = true }
+              .disabled(model.busy)
+          }.padding(12).background(.orange.opacity(0.1))
+            .alert(L("更新后台服务？", "Update Background Service?"), isPresented: $confirmServiceUpdate) {
+              Button(L("取消", "Cancel"), role: .cancel) {}
+              Button(L("更新并重启", "Update and Restart")) {
+                Task { await model.updateService() }
+              }
+            } message: {
+              Text(L(
+                "将切换到当前应用内的 kmsd，断开所有代理连接并结束会话。已保存的密钥和配置会保留。",
+                "Switching to the bundled kmsd disconnects proxies and ends sessions. Saved secrets and settings are kept."))
+            }
+        }
         if current == .secrets {
           Picker(L("密钥", "Secrets"), selection: $showProfiles) {
             Text(L("密钥条目", "Secret Entries")).tag(false)
@@ -209,9 +223,25 @@ private struct Dashboard: View {
             Task { await model.refresh() }
           }
         } else if model.locked {
-          placeholder(pageAction, L("MacKMS 已锁定，请先解锁。", "Unlock MacKMS to continue."), L("解锁", "Unlock")) {
-            Task { _ = await model.perform(Request(action: "unlock")) }
+          VStack(spacing: 12) {
+            Image(systemName: "lock").font(.system(size: 36)).foregroundStyle(.secondary)
+            Text(L("MacKMS 已锁定", "MacKMS is locked")).font(.title2.bold())
+            if model.proxiesWhileLocked {
+              Text(L("代理仍在运行，定时授权到期后会自动停止。", "Proxies are still running. Timed grants expire on schedule."))
+                .foregroundStyle(.secondary)
+            }
+            HStack {
+              if model.proxiesWhileLocked {
+                Button(L("停止所有代理", "Stop All Proxies"), role: .destructive) {
+                  Task { _ = await model.perform(Request(action: "lock")) }
+                }
+              }
+              Button(L("解锁", "Unlock")) {
+                Task { _ = await model.perform(Request(action: "unlock")) }
+              }.buttonStyle(.borderedProminent).disabled(model.busy)
+            }
           }
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if current == .secrets && showProfiles {
           EnvironmentProfiles(copy: copy)
         } else {
@@ -259,10 +289,16 @@ private struct Dashboard: View {
       model.screenLocked()
     }
     .sheet(item: $edit) {
-      ConfigurationSheet(item: $0, backToChooser: add).environmentObject(model)
+      ConfigurationSheet(item: $0, backToChooser: add).id($0.id).environmentObject(model)
     }
     .sheet(item: $connection) {
-      ConnectionSettings(proxy: $0, copy: copy).environmentObject(model)
+      ConnectionSettings(proxy: $0, copy: copy).id($0.version).environmentObject(model)
+    }
+    .sheet(item: $rename) {
+      RenameProxySheet(proxy: $0) { search = "" }.id($0.version).environmentObject(model)
+    }
+    .sheet(item: $diagnostics) {
+      DebugLogSheet(proxy: $0).id($0.id).environmentObject(model)
     }
     .alert(
       pending?.title ?? "",
@@ -279,7 +315,7 @@ private struct Dashboard: View {
     .alert(
       L("操作失败", "Operation Failed"),
       isPresented: Binding(
-        get: { model.failure != nil && edit == nil && connection == nil },
+        get: { model.failure != nil && edit == nil && connection == nil && rename == nil },
         set: { if !$0 { model.failure = nil } })
     ) {
       Button(L("好", "OK"), role: .cancel) {}
@@ -317,38 +353,33 @@ private struct Dashboard: View {
 
   @ViewBuilder private func proxyActions(_ p: Summary) -> some View {
     let active = model.running.first { $0.name == p.name }
+    Button(L("连接参数", "Connection Settings")) { connection = p }
     if p.access == "session" {
-      Button(L("连接参数", "Connection Settings")) { connection = p }
       if let id = active?.fixedSession {
         Button(L("停止直连", "Stop Direct Access")) { stopLocal(id) }
       } else if p.localUsername != nil {
         Menu(L("启动代理", "Start Proxy")) {
-          ForEach([30, 60, 480], id: \.self) { minutes in
-            Button(durationLabel(minutes)) {
-              Task {
-                _ = await model.perform(
-                  Request(action: "start-local", name: p.name, version: p.version, ttl: minutes * 60))
-              }
+          ForEach(ProxyDuration.allCases, id: \.self) { duration in
+            Button(duration.label) {
+              Task { _ = await model.perform(duration.start(p)) }
             }
           }
         }.fixedSize().disabled(model.busy)
       }
     } else if active == nil {
-      Menu(L("启动免密代理", "Start Without Password")) {
-        ForEach([30, 60, 480], id: \.self) { m in
-          let duration = durationLabel(m)
-          Button(duration) {
+      Menu(L("启动免密代理", "Start Proxy")) {
+        ForEach(ProxyDuration.allCases, id: \.self) { duration in
+          Button(duration.label) {
             pending = Confirmation(
               title: L("开启免密代理 \(p.name)？", "Start \(p.name) without a password?"),
               detail: L(
-                "\(duration)内，其他能连接此端口的本机程序也能使用代理。",
-                "For \(duration), any local app that can reach this port can use the proxy."),
-              request: Request(
-                action: "start", access: "loopback", names: [p.name], ttl: m * 60),
+                "\(duration.label)。即使屏幕锁定，其他能连接此端口的本机程序也能使用代理。",
+                "\(duration.label). Any local app that can reach this port can use the proxy, even while the screen is locked."),
+              request: duration.start(p),
               destructive: false)
           }
         }
-      }.fixedSize()
+      }.fixedSize().disabled(model.busy)
     }
   }
 
@@ -378,16 +409,32 @@ private struct Dashboard: View {
               Text("\(proxySpecs[p.kind]?.name ?? p.kind) · \(policy) · \(connectionCount(p.connections))")
                 .foregroundStyle(.secondary)
               Text(launchInfo(p)).font(.caption).foregroundStyle(.secondary)
+              if p.debugMode == .basic || p.debugMode == .detail {
+                Text(p.debugMode == .detail
+                  ? L("正在记录 SQL 和结果片段", "Logging SQL and result snippets")
+                  : L("正在记录连接日志", "Logging connections"))
+                  .font(.caption).foregroundStyle(.orange)
+              }
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 6) {
               Text("127.0.0.1:\(String(p.port))").monospaced()
-              let expiry = Date(timeIntervalSince1970: Double(p.expires)).formatted(
-                date: .omitted, time: .standard)
-              Text(L("最早到期 \(expiry)", "First expiry \(expiry)"))
-                .foregroundStyle(.secondary)
+              if p.untilShutdown == true {
+                Text(L("持续运行", "Continuous")).foregroundStyle(.secondary)
+              }
+              if p.expires > 0 {
+                let expiry = Date(timeIntervalSince1970: Double(p.expires)).formatted(
+                  date: .omitted, time: .standard)
+                Text(L("最早到期 \(expiry)", "First expiry \(expiry)")).foregroundStyle(.secondary)
+              }
             }
             Button(L("复制地址", "Copy Address")) { copy("127.0.0.1:\(p.port)") }
+            Button {
+              diagnostics = p
+            } label: {
+              Label(L("调试日志", "Debug Log"), systemImage: "terminal")
+            }.labelStyle(.iconOnly).disabled(model.needsServiceUpdate || model.busy)
+              .help(L("调试日志", "Debug Log"))
             Menu(L("管理", "Manage")) {
               if p.kind == "http", let item = model.profiles.first(where: { $0.name == p.name }) {
                 Button(L("查看配置", "View Settings")) { HTTPWindow.open(item, model: model) }
@@ -428,10 +475,9 @@ private struct Dashboard: View {
         ) { add() }
       } else {
         List(rows) { p in
-          HStack(spacing: 12) {
+          let summary = HStack(spacing: 12) {
             Image(systemName: p.kind == "env" ? "key" : (proxySpecs[p.kind]?.icon ?? "network"))
-              .font(.title2).foregroundStyle(
-                .tint)
+              .font(.title2).foregroundStyle(.tint)
             VStack(alignment: .leading, spacing: 6) {
               Text(p.name).font(.headline)
               if let detail = HTTPConfig.localizedSummary(p.detail) { Text(detail).font(.callout) }
@@ -442,7 +488,8 @@ private struct Dashboard: View {
                   : "\(proxySpecs[p.kind]?.name ?? p.kind) · \(policy) · 127.0.0.1:\(String(p.port ?? 0))"
               ).foregroundStyle(.secondary)
             }
-            Spacer()
+          }
+          let actions = HStack(spacing: 10) {
             if p.kind == "env" {
               Menu(L("复制引用", "Copy Reference")) {
                 ForEach(p.fields, id: \.self) { key in
@@ -451,6 +498,7 @@ private struct Dashboard: View {
               }.fixedSize()
             } else if proxySpecs[p.kind] != nil {
               proxyActions(p)
+              Button(L("重命名", "Rename")) { rename = p }
             }
             Button(L("编辑", "Edit")) {
               if p.kind == "http" {
@@ -468,6 +516,17 @@ private struct Dashboard: View {
                 request: Request(action: "remove", name: p.name, version: p.version))
             } label: {
               Label(L("删除", "Delete"), systemImage: "trash").labelStyle(.iconOnly)
+            }
+          }.fixedSize()
+          ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+              summary
+              Spacer(minLength: 0)
+              actions
+            }
+            VStack(alignment: .leading, spacing: 10) {
+              summary
+              actions.frame(maxWidth: .infinity, alignment: .trailing)
             }
           }.padding(.vertical, 9)
         }

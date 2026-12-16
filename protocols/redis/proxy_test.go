@@ -74,6 +74,11 @@ func checkRedisTLS(t *testing.T, fixed bool) {
 		w.Sessions.Grant("local", pass)
 	}
 	defer w.Close()
+	if fixed {
+		if _, err := w.Debug.Command("basic", "redis"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	local, err := w.ListenExtra()
 	if err != nil {
 		t.Fatal(err)
@@ -115,6 +120,18 @@ func checkRedisTLS(t *testing.T, fixed bool) {
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+	if fixed {
+		log, err := w.Debug.Command("read", "redis")
+		if err != nil || !bytes.Contains(log, []byte("redis.local_auth_failed")) ||
+			!bytes.Contains(log, []byte("upstream.tls_connected")) || !bytes.Contains(log, []byte("redis.forward")) {
+			t.Fatal("missing Redis diagnostic events", err)
+		}
+		for _, hidden := range []string{"opaque-id", "test-only", "wrong", "SETNAME", "demo", "PONG"} {
+			if bytes.Contains(log, []byte(hidden)) {
+				t.Error("debug log exposed Redis credentials or data")
+			}
+		}
 	}
 }
 

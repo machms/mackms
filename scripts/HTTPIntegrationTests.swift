@@ -133,12 +133,62 @@ extension WorkerTests {
     try check(workers.snapshot().map(\.name) == ["stock"], "wrong app revoked on rotation")
     try check(try probeHTTP(port, app: "orders", token: token) == 41001, "stale grant accepted")
     try check(try probeHTTP(port, app: "stock", token: stock) == 41002, "peer worker stopped")
-    service.lock()
-    try check(workers.snapshot().isEmpty, "worker survived lock")
-    print("HTTP OK · signed Pre/Post, Profile, shared listener, rotation and lock")
+
+    // The shared port serves one persistent login, a short grant on the same
+    // worker and an independent process-bound grant on a different worker.
+    let orders = try store.get("orders")
+    let persistent = Request(
+      action: "start-local", name: orders.name, version: orders.version, untilShutdown: true)
+    let priorPrompts = prompts
+    let started = try run(persistent)
+    try check(started.env == nil && prompts == priorPrompts + 1, "persistent login bypassed approval")
+    let earliest = Int64(Date().timeIntervalSince1970) + 2
+    let short = try workers.open([orders], pid: pid, ttl: 2)
+    guard let temporary = short["orders"]?["session_token"],
+      let mixed = workers.snapshot().first(where: { $0.name == "orders" }),
+      let savedID = mixed.fixedSession
+    else { throw Failure("missing shared grants") }
+    let latest = Int64(Date().timeIntervalSince1970) + 2
+    try check(
+      mixed.untilShutdown == true && mixed.sessions.count == 2
+        && mixed.expires >= earliest && mixed.expires <= latest,
+      "mixed grants lost their lifetime or next expiry")
+    service.lockForScreen()
+    service.lockForScreen()
+    let locked = try run(Request(action: "status"))
+    try check(
+      locked.locked == true && locked.hasRunningProxies == true && locked.profiles == nil
+        && locked.running == nil && locked.environments == nil,
+      "screen lock exposed management data")
+    try reject(job, cli: true)
+    try check(try probeHTTP(port, app: "orders", token: temporary) == 41002, "timed grant lost on lock")
+    try check(try probeHTTP(port, app: "orders", token: savedToken) == 41002, "persistent grant lost on lock")
+    try check(try probeHTTP(port, app: "stock", token: stock) == 41002, "peer lost on lock")
+    try check(try probeHTTP(port, app: "stock", token: savedToken) == 41001, "cross-app access on lock")
+    usleep(2_200_000)
+    workers.expireAfterWake()
+    try check(try probeHTTP(port, app: "orders", token: temporary) == 41001, "expired grant accepted")
+    guard let remaining = workers.snapshot().first(where: { $0.name == "orders" }) else {
+      throw Failure("persistent worker stopped on expiry")
+    }
+    try check(
+      remaining.id == mixed.id && remaining.untilShutdown == true && remaining.expires == 0
+        && remaining.sessions == [savedID], "wrong grant survived expiry")
+    try check(try probeHTTP(port, app: "orders", token: savedToken) == 41002, "persistent grant expired")
+    try check(try probeHTTP(port, app: "stock", token: stock) == 41002, "peer expired")
+
+    // Explicit lock must still close all workers even when management is already locked.
+    try run(Request(action: "lock"))
+    let stopped = try run(Request(action: "status"))
+    try check(stopped.locked == true && stopped.hasRunningProxies == false, "bad manual lock status")
+    try check(workers.snapshot().isEmpty, "worker survived manual lock")
+    try check(try probeHTTP(port, app: "orders", token: savedToken) == nil, "shared port still listening")
+    try run(Request(action: "unlock"))
+    try check(workers.snapshot().isEmpty, "manual lock was undone on unlock")
+    print("HTTP OK · signed Pre/Post, Profile, shared listener, rotation, screen lock and manual lock")
   }
 
-  private static func probeHTTP(_ port: Int, app: String, token: String) throws -> Int {
+  static func probeHTTP(_ port: Int, app: String, token: String) throws -> Int? {
     let fd = socket(AF_INET, SOCK_STREAM, 0)
     guard fd >= 0 else { throw Failure("socket") }
     defer { close(fd) }
@@ -154,6 +204,7 @@ extension WorkerTests {
         connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
       }
     }
+    if status < 0 && errno == ECONNREFUSED { return nil }
     guard status == 0 else { throw Failure("listener unavailable") }
     let request =
       "GET / HTTP/1.1\r\nHost: missing.test\r\nX-KMS-App: \(app)\r\n"

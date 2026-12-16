@@ -115,7 +115,25 @@ def execute(job, read, send):
         if len(args.posonlyargs) + len(args.args) != 1 or args.kwonlyargs:
             raise ValueError
         compile(tree, "<script>", "exec")
+        if job["phase"] == "intercept":
+            if args.vararg or args.kwarg:
+                raise ValueError
+            send(True)
+            return
         done()
+        return
+
+    # One request per process. Interceptors only receive protocol metadata
+    # and can reply with a single boolean, without any host RPC capability.
+    if job["phase"] == "intercept":
+        if type(job["input"]) is not dict:
+            raise TypeError
+        namespace = {"__name__": "kms_interceptor"}
+        exec(compile(job["source"], "<script>", "exec"), namespace)
+        decision = namespace["intercept"](job["input"])
+        if decision is not True and decision is not False:
+            raise TypeError
+        send(decision)
         return
 
     sequence = 0

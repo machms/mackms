@@ -53,6 +53,21 @@ private final class PendingAuthentication: LAContext {
     }
     let count = try channel.exchange(request)
     precondition(count == 258)
+    let frame = Data(#"{"mode":"basic","lines":["test"]}"#.utf8)
+    try output.fileHandleForWriting.write(contentsOf: Data([0, 0, 0, UInt8(frame.count)]))
+    try output.fileHandleForWriting.write(contentsOf: frame + Data([0, 0, 0, 7]))
+    let snapshot = try channel.debug(.read)
+    let next = try channel.exchange(request)
+    precondition(snapshot.mode == .basic && snapshot.lines == ["test"] && next == 7)
+    for invalid: [UInt8] in [[0, 1, 0, 1], [0, 0, 0, 2, 123, 125], [0, 0, 0, 4, 1]] {
+      let reader = Pipe()
+      let bad = try WorkerChannel(
+        input: input.fileHandleForWriting, output: reader.fileHandleForReading)
+      try reader.fileHandleForWriting.write(contentsOf: Data(invalid))
+      precondition((try? bad.debug(.read, timeout: .milliseconds(60))) == nil)
+      try reader.fileHandleForWriting.write(contentsOf: Data([0, 0, 0, 8]))
+      precondition((try? bad.exchange(request)) == nil, "resynchronized after invalid debug frame")
+    }
     try output.fileHandleForWriting.write(contentsOf: Data([0, 0]))
     precondition((try? channel.exchange(request, timeout: .milliseconds(60))) == nil)
     try output.fileHandleForWriting.write(contentsOf: Data([0, 1, 0, 0, 0, 2]))
@@ -270,10 +285,20 @@ private final class PendingAuthentication: LAContext {
     try reject(start(saved, 60), cli: true)
     try reject(start(saved, 0))
     try reject(start(saved, 28801))
+    var continuous = Request(action: "start-local", name: saved.name, version: saved.version)
+    try reject(continuous)
+    continuous.untilShutdown = true
+    try reject(continuous, cli: true)
+    var ambiguous = continuous
+    ambiguous.ttl = 60
+    try reject(ambiguous)
+    try reject(Request(action: "run", untilShutdown: true), cli: true)
     precondition(reasons.count == 2)
     allowed = false
     try reject(start(saved, 28800), mentioning: "cancel")
     precondition(reasons.last?.contains("28800") == true)
+    try reject(continuous, mentioning: "cancel")
+    precondition(reasons.last?.contains("关机") == true)
     try reject(clear(saved), mentioning: "cancel")
     precondition(store.items[saved.name]?.version == saved.version)
     allowed = true
@@ -401,12 +426,340 @@ private final class PendingAuthentication: LAContext {
     precondition(prompt == "Unlock MacKMS on this Mac")
   }
 
+  private static func testConnectionUpdates(port: () throws -> Int) throws {
+    let store = TestVault()
+    var prompts = [String]()
+    var allowed = true
+    let service = Service(vault: store, proxies: Proxies(team: "TEST")) { reason in
+      prompts.append(reason)
+      if !allowed { throw Failure("cancel") }
+    }
+    func edit(
+      _ p: Profile, port: Int? = nil, access: String? = nil, login: LocalLogin? = nil,
+      mode: BucketMode? = nil
+    ) -> Request {
+      Request(
+        action: "update-connection", name: p.name, version: p.version, port: port, access: access,
+        localLogin: login, bucketMode: mode)
+    }
+    func reject(
+      _ request: Request, cli: Bool = false, afterApproval: Bool = false, mentioning text: String = ""
+    ) throws {
+      let count = prompts.count
+      let before = try store.list().map(\.version).sorted()
+      do {
+        _ = try service.handle(request, cli: cli, pid: getpid())
+        fatalError("unexpected connection update")
+      } catch let failure as Failure {
+        precondition(text.isEmpty || failure.message.contains(text), failure.message)
+      }
+      let after = try store.list().map(\.version).sorted()
+      precondition(before == after && prompts.count == count + (afterApproval || !allowed ? 1 : 0))
+    }
+    func apply(_ request: Request) throws -> Profile {
+      let old = try store.get(request.name!)
+      let count = prompts.count
+      let reply = try service.handle(request, cli: false, pid: getpid())
+      let saved = try store.get(old.name)
+      precondition(prompts.count == count + 1 && saved.version != old.version)
+      precondition(saved.values == old.values && saved.kind == old.kind)
+      precondition(reply.http == nil && reply.env == nil && reply.profiles == nil)
+      return saved
+    }
+
+    // An unrelated process occupying the existing port must not prevent a credential edit.
+    let occupied = try port()
+    let listener = socket(AF_INET, SOCK_STREAM, 0)
+    precondition(listener >= 0)
+    defer { close(listener) }
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    address.sin_port = UInt16(occupied).bigEndian
+    withUnsafePointer(to: &address) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        precondition(bind(listener, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0)
+      }
+    }
+    precondition(listen(listener, 1) == 0)
+    let secret = Profile(name: "secret", kind: "env", values: ["token": "sample-secret"])
+    let cache = Profile(
+      name: "cache", kind: "redis", values: proxySpecs["redis"]!.testValues, port: occupied,
+      access: "session", localLogin: LocalLogin(username: "client", password: "sample-fixed"))
+    let sql = Profile(
+      name: "sql", kind: "trino", values: proxySpecs["trino"]!.testValues, port: try port(),
+      access: "session")
+    store.items = [cache.name: cache, sql.name: sql, secret.name: secret]
+    let nextPort = try port()
+    try reject(edit(secret, port: nextPort))
+    try reject(edit(cache, port: nextPort), cli: true)
+    try reject(edit(cache))
+    try reject(edit(cache, port: occupied, access: "session", login: LocalLogin(username: "client")))
+    let repeated = edit(cache, login: cache.localLogin)
+    allowed = false
+    try reject(repeated, mentioning: "cancel")
+    allowed = true
+    try reject(repeated, afterApproval: true, mentioning: "没有变化")
+    for invalid in [1023, 65536, sql.port!] { try reject(edit(cache, port: invalid)) }
+    try reject(edit(cache, access: "unknown"))
+    try reject(edit(cache, access: "loopback", login: cache.localLogin))
+    try reject(edit(cache, mode: .alias))
+    try reject(edit(cache, login: LocalLogin(username: "bad user")))
+    try reject(Request(action: "update-connection", name: cache.name, port: nextPort))
+    var mixed = edit(cache, port: nextPort)
+    mixed.values = ["password": "sample-injected"]
+    try reject(mixed)
+    mixed.values = nil
+    mixed.http = HTTPConfig()
+    try reject(mixed)
+    mixed.http = nil
+    mixed.newName = "other"
+    try reject(mixed)
+    try reject(Request(
+      action: "set-local-login", name: cache.name, version: cache.version, port: nextPort,
+      localLogin: cache.localLogin))
+    let username = edit(cache, port: occupied, login: LocalLogin(username: "changed"))
+    let account = try apply(username)
+    precondition(account.localLogin == LocalLogin(username: "changed", password: "sample-fixed"))
+    try reject(username, mentioning: "配置已更新")
+    let rotated = try apply(edit(account, login: LocalLogin(username: "changed", password: "sample-new")))
+    precondition(rotated.port == occupied && rotated.localLogin?.password == "sample-new")
+    let moved = try apply(edit(rotated, port: nextPort))
+    precondition(moved.port == nextPort && moved.localLogin == rotated.localLogin)
+    try reject(edit(moved, port: occupied), mentioning: "端口不可用")
+    let open = edit(moved, port: try port(), access: "loopback")
+    allowed = false
+    try reject(open, mentioning: "cancel")
+    precondition(store.items[cache.name]?.localLogin == rotated.localLogin)
+    allowed = true
+    let loopback = try apply(open)
+    precondition(loopback.localLogin == nil && loopback.port == open.port && loopback.access == "loopback")
+    precondition(prompts.last?.contains("清除") == true && prompts.last?.contains("免密") == true)
+    try reject(edit(loopback, login: cache.localLogin))
+    let session = try apply(edit(loopback, access: "session"))
+    precondition(session.localLogin == nil && session.access == "session")
+    try reject(edit(session, login: LocalLogin(username: "changed")))
+    try reject(edit(sql, access: "loopback"))
+    try reject(edit(sql, login: LocalLogin(username: "reports", password: "invalid password")))
+    let both = edit(sql, port: try port(), login: LocalLogin(username: "report", password: "sample-sql"))
+    let updated = try apply(both)
+    precondition(updated.localLogin == both.localLogin && updated.port == both.port)
+    let digest = String(repeating: "a", count: 64)
+    func script(_ p: Profile, _ name: String?, _ hash: String?) -> Request {
+      var q = edit(p)
+      q.interceptor = name
+      q.interceptorSHA256 = hash
+      return q
+    }
+    for invalid in ["../task.py", "task", "a.py\n", "a.b.py", String(repeating: "x", count: 65) + ".py"] {
+      try reject(script(updated, invalid, digest))
+    }
+    for invalid in [nil, "", String(digest.dropFirst()), digest.uppercased()] {
+      try reject(script(updated, "read_only.py", invalid))
+    }
+    try reject(script(updated, nil, digest))
+    try reject(script(updated, "", digest))
+    try reject(script(session, "read_only.py", digest))
+    let enable = script(updated, "read_only.py", digest)
+    try reject(enable, cli: true)
+    allowed = false
+    try reject(enable, mentioning: "cancel")
+    allowed = true
+    let policy = try apply(enable)
+    precondition(policy.summary.interceptor == enable.interceptor && policy.summary.interceptorSHA256 == digest)
+    precondition(prompts.last?.contains("read_only.py") == true)
+    try reject(script(policy, "read_only.py", digest))
+    let changedHash = String(repeating: "b", count: 64)
+    var repin = script(policy, "read_only.py", changedHash)
+    repin.localLogin = updated.localLogin
+    let pinned = try apply(repin)
+    precondition(pinned.interceptorSHA256 == changedHash && pinned.localLogin == updated.localLogin)
+    var save = Request(
+      action: "save", name: pinned.name, kind: pinned.kind, version: pinned.version, values: [:],
+      port: pinned.port, access: pinned.access, interceptor: "")
+    try reject(save, cli: true)
+    try reject(save)
+    save.interceptor = nil
+    _ = try service.handle(save, cli: true, pid: getpid())
+    let keep = try store.get(pinned.name)
+    precondition(keep.interceptor == "read_only.py" && keep.interceptorSHA256 == changedHash)
+    let rename = Request(action: "rename-proxy", name: keep.name, version: keep.version, newName: "renamed")
+    _ = try service.handle(rename, cli: false, pid: getpid())
+    let renamed = try store.get("renamed")
+    precondition(renamed.interceptor == keep.interceptor && renamed.interceptorSHA256 == changedHash)
+    try reject(script(renamed, "", nil), cli: true)
+    let removed = try apply(script(renamed, "", nil))
+    precondition(removed.interceptor == nil && removed.interceptorSHA256 == nil)
+    let files = Profile(
+      name: "files", kind: "s3", values: proxySpecs["s3"]!.testValues, port: try port(),
+      access: "loopback")
+    store.items[files.name] = files
+    try reject(edit(files, mode: .alias))  // Older entries already use the alias.
+    try reject(edit(files, access: "session", login: cache.localLogin))
+    let token = LocalLogin(password: "sample-token")
+    let s3 = try apply(edit(files, access: "session", login: token, mode: .original))
+    precondition(s3.localLogin == token && s3.bucketMode == .original && s3.access == "session")
+    precondition(prompts.last?.contains("真实桶名") == true)
+    try reject(edit(s3, login: LocalLogin()))
+    let alias = try apply(edit(s3, mode: .alias))
+    precondition(alias.localLogin == token && alias.bucketMode == .alias)
+
+    let first = try port()
+    let second = try port()
+    let custom = HTTPDomain(input: "orders.test", origin: "https://example.test")
+    let local = HTTPDomain(input: "127.0.0.1:\(first)", origin: "https://local.example.test")
+    let web = Profile(
+      name: "web", kind: "http", values: [:], port: first, access: "session",
+      http: HTTPConfig(hosts: [custom, local]), localLogin: token)
+    for duplicate in ["127.0.0.1:\(second)", "127.0.0.1:0\(second)", "[::ffff:127.0.0.1]:\(second)"] {
+      var conflict = web
+      conflict.http?.hosts[0].input = duplicate
+      store.items[web.name] = conflict
+      try reject(edit(web, port: second), mentioning: "Host")
+    }
+    store.items[web.name] = web
+    var expected = web.http
+    expected?.hosts[1].input = "127.0.0.1:\(second)"
+    var dedicated = try apply(edit(web, port: second))
+    precondition(dedicated.http == expected && dedicated.localLogin == token)
+    dedicated.http?.group = "shared"
+    let peer = Profile(
+      name: "peer", kind: "http", values: [:], port: second, access: "session",
+      http: HTTPConfig(group: "shared", hosts: [custom]))
+    store.items[dedicated.name] = dedicated
+    store.items[peer.name] = peer
+    try reject(edit(peer, access: "loopback"))
+    try reject(edit(peer, port: first), mentioning: "共享组")
+    try reject(edit(peer, login: token), afterApproval: true, mentioning: "共享组")
+    let changed = try apply(edit(dedicated, login: LocalLogin(password: "sample-replaced")))
+    precondition(changed.http == dedicated.http && changed.localLogin?.password == "sample-replaced")
+    precondition(!prompts.contains { $0.contains("sample-") || $0.contains("example-bucket") })
+    service.lockForScreen()
+    try reject(edit(session, port: nextPort), mentioning: "锁定")
+  }
+
+  private static func testProxyRename() throws {
+    let store = TestVault()
+    let secret = Profile(name: "key", kind: "env", values: ["token": "sample-secret"])
+    let host = HTTPDomain(
+      input: "orders.test", origin: "https://api.example.test",
+      variables: [.init(name: "TOKEN", path: secret.name, field: "token")])
+    let web = Profile(
+      name: "orders", kind: "http", values: [:], port: 18081, access: "session",
+      http: HTTPConfig(group: "apps", hosts: [host]), localLogin: LocalLogin(password: "sample-web"))
+    let files = Profile(
+      name: "files", kind: "s3", values: proxySpecs["s3"]!.testValues, port: 19001,
+      access: "session", localLogin: LocalLogin(password: "sample-fixed"), bucketMode: .original)
+    store.items = [secret.name: secret, web.name: web, files.name: files]
+    var prompts = [String]()
+    var onApproval: (() throws -> Void)?
+    let service = Service(vault: store, proxies: Proxies(team: "TEST")) { reason in
+      prompts.append(reason)
+      try onApproval?()
+    }
+    func rename(_ p: Profile, _ alias: String) -> Request {
+      Request(action: "rename-proxy", name: p.name, version: p.version, newName: alias)
+    }
+    func reject(_ request: Request) {
+      precondition((try? service.handle(request, cli: false, pid: getpid())) == nil)
+    }
+    let change = rename(files, "dev/files")
+    for alias in ["", files.name, secret.name, web.name, "-bad", "bad//path", "bad\n",
+                  String(repeating: "a", count: 129)] {
+      reject(rename(files, alias))
+    }
+    reject(rename(secret, "other"))
+    reject(rename(web, "dev/orders"))
+    reject(Request(action: "rename-proxy", name: files.name, newName: "new"))
+    reject(Request(action: "rename-proxy", name: files.name, version: "old", newName: "new"))
+    reject(Request(action: "remove", name: files.name, version: files.version, newName: "new"))
+    var mixed = change
+    mixed.values = ["sk": "replacement"]
+    reject(mixed)
+    precondition(prompts.isEmpty)
+
+    onApproval = { throw Failure("cancel") }
+    reject(change)
+    // A conflicting entry created while awaiting authentication must not be overwritten.
+    let collision = Profile(name: "dev/files", kind: "env", values: ["token": "existing"])
+    onApproval = { store.items[collision.name] = collision }
+    reject(change)
+    precondition(store.items[collision.name]?.version == collision.version)
+    store.items[collision.name] = nil
+    precondition(store.items[files.name]?.version == files.version)
+    onApproval = nil
+    _ = try service.handle(change, cli: false, pid: getpid())
+    let renamed = try store.get("dev/files")
+    precondition(renamed.version != files.version && store.items[files.name] == nil)
+    precondition(renamed.localLogin == files.localLogin && renamed.bucketMode == .original)
+    precondition(renamed.values == files.values && renamed.port == files.port && renamed.access == files.access)
+    reject(change)
+    precondition(prompts.count == 3 && prompts.last?.contains("dev/files") == true)
+
+    var cli = rename(web, "orders-new")
+    cli.language = AppLanguage.english.rawValue
+    let reply = service.response(to: cli, cli: true, pid: getpid())
+    precondition(reply.error == nil && reply.http == nil && prompts.last?.contains("Rename proxy") == true)
+    let app = try store.get("orders-new")
+    precondition(app.http == web.http && app.localLogin == web.localLogin && app.version != web.version)
+    precondition(store.items[web.name] == nil && store.items[secret.name]?.version == secret.version)
+    let status = try service.handle(Request(action: "status"), cli: false, pid: getpid())
+    let data = String(decoding: try JSONEncoder().encode(status), as: UTF8.self)
+    precondition(!data.contains("sample-") && !prompts.contains { $0.contains("sample-") })
+    service.lock()
+    reject(rename(renamed, "locked"))
+    precondition(prompts.count == 4)
+  }
+
+  private static func testProxySaveValidation(port: Int) throws {
+    let trino = proxySpecs["trino"]!
+    for cli in [false, true] {
+      let store = TestVault()
+      var approvals = 0
+      let service = Service(vault: store, proxies: Proxies(team: "TEST")) { _ in approvals += 1 }
+      let valid = Request(
+        action: "save", name: "test/trino", kind: trino.id, values: trino.testValues,
+        port: port, access: defaultAccess)
+      func rejected(_ request: Request, _ chinese: String, _ english: String) {
+        var q = request
+        for (language, expected) in [(AppLanguage.chinese, chinese), (.english, english)] {
+          q.language = language.rawValue
+          let reply = service.response(to: q, cli: cli, pid: getpid())
+          precondition(reply.error == expected)
+        }
+      }
+      var unknown = valid
+      unknown.kind = "private-unsupported-type"
+      rejected(
+        unknown, "后台服务不支持此代理类型。请更新 MacKMS 并重启后台服务。",
+        "The background service does not support this proxy type. Update MacKMS and restart the service.")
+      for invalid in [nil, 1023, 65536] {
+        var q = valid
+        q.port = invalid
+        rejected(q, "本地端口应为 1024 到 65535。", "Enter a local port from 1024 to 65535.")
+      }
+      for unsupported in [nil, "loopback", "private-policy"] {
+        var q = valid
+        q.access = unsupported
+        rejected(
+          q, "此代理不支持所选访问策略。", "This proxy does not support the selected access policy.")
+      }
+      precondition(approvals == 0 && store.items.isEmpty)
+      let reply = service.response(to: valid, cli: cli, pid: getpid())
+      precondition(reply.error == nil && approvals == 1)
+      let saved = try store.get("test/trino")
+      precondition(saved.kind == "trino" && saved.port == port && saved.access == "session")
+    }
+  }
+
   private static func testService() throws {
     try checkProtocolValidation()
     try testWorkerChannel()
     try testLockDuringAuthentication()
     try testPortReuse()
     try testFieldRemoval()
+    try testProxyRename()
     // Pick distinct ephemeral ports to avoid conflicts with the developer's listeners.
     var used = Set<Int>()
     func port() throws -> Int {
@@ -430,7 +783,9 @@ private final class PendingAuthentication: LAContext {
       throw Failure("no free loopback port")
     }
     let cachePort = try port()
+    try testConnectionUpdates(port: port)
     try testLocalLogin(port: cachePort)
+    try testProxySaveValidation(port: port())
     let invalidPort = try port()
     let ports = try Dictionary(uniqueKeysWithValues: protocolList.map { ($0.id, try port()) })
     let store = TestVault()
@@ -727,6 +1082,9 @@ private final class PendingAuthentication: LAContext {
       _ = try interrupted.handle(save, cli: false, pid: getpid())
       fatalError("a lock must cancel pending writes")
     } catch {}
+    precondition(store.items["dev/billing"]!.version == oldVersion)
+    interrupted = Service(vault: store, proxies: Proxies(team: "TEST")) { _ in interrupted.lockForScreen() }
+    precondition((try? interrupted.handle(save, cli: false, pid: getpid())) == nil)
     precondition(store.items["dev/billing"]!.version == oldVersion)
     interrupted = nil
     print("Service authorization OK")

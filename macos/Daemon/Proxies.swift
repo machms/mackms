@@ -50,6 +50,36 @@ final class WorkerChannel {
   }
 
   func exchange(_ request: Data, timeout: DispatchTimeInterval = .seconds(3)) throws -> UInt32 {
+    try transaction(request, timeout: timeout) { value, _ in value }
+  }
+
+  func debug(_ command: DebugCommand, timeout: DispatchTimeInterval = .seconds(3)) throws -> DebugSnapshot {
+    var request = try JSONEncoder().encode(["action": "debug", "mode": command.rawValue])
+    request.append(10)
+    return try transaction(request, timeout: timeout) { count, deadline in
+      let bad = Failure(L("无法读取代理调试日志。", "Could not read the proxy debug log."))
+      guard (1...65536).contains(count) else { throw bad }
+      let reader = output.fileDescriptor
+      var data = Data(count: Int(count))
+      try data.withUnsafeMutableBytes { bytes in
+        try transfer(reader, event: POLLIN, count: bytes.count, deadline: deadline) {
+          read(reader, bytes.baseAddress! + $0, $1)
+        }
+      }
+      guard let snapshot = try? JSONDecoder().decode(DebugSnapshot.self, from: data),
+        [.off, .basic, .detail].contains(snapshot.mode),
+        command == .read || command == .clear || snapshot.mode == command,
+        (snapshot.mode != .off && command != .clear) || snapshot.lines.isEmpty
+      else { throw bad }
+      return snapshot
+    }
+  }
+
+  // A debug frame must complete within the same deadline as its length prefix.
+  private func transaction<T>(
+    _ request: Data, timeout: DispatchTimeInterval,
+    receive: (UInt32, DispatchTime) throws -> T
+  ) throws -> T {
     guard valid else {
       throw Failure(L("代理控制通道已失效", "The proxy control channel is no longer valid."))
     }
@@ -71,13 +101,14 @@ final class WorkerChannel {
         read(reader, bytes.baseAddress! + $0, $1)
       }
     }
+    let result = try receive(UInt32(bigEndian: value), deadline)
     valid = true
-    return UInt32(bigEndian: value)
+    return result
   }
 }
 
 // Anonymous pipes only. Neither argv nor the worker's environment contains a
-// profile. Responses are four-byte counters, never upstream errors or headers.
+// profile. Only explicit debug requests carry a bounded payload after the counter.
 private final class Worker {
   let process = Process()
   private let input = Pipe()
@@ -93,9 +124,14 @@ private final class Worker {
   let dependencies: Set<String>
   let socket: String?
   let relay: String?
-  var grants = [String: Date]()
+  struct Grant {
+    // An explicit continuous grant lives only in this running service.
+    let expires: Date?
+  }
+  var grants = [String: Grant]()
   var watchers = [String: DispatchSourceProcess]()
   var fixedSession: String?
+  private(set) var debugMode: DebugCommand = .off
 
   init(_ p: Profile, team: String, url: URL, source: String) throws {
     profile = p.summary
@@ -104,7 +140,7 @@ private final class Worker {
     socket = p.socket
     relay = p.relay
     let rule = try verifiedHelper(url, team: team, role: "proxy")
-    if p.http?.hasScripts == true {
+    if p.http?.hasScripts == true || p.interceptor != nil {
       _ = try verifiedHelper(
         url.deletingLastPathComponent().appendingPathComponent("kms-python"),
         team: team, role: "python")
@@ -129,7 +165,14 @@ private final class Worker {
       if proxySpecs[p.kind]?.supportsBucketMode == true && p.bucketMode == nil {
         startup.bucketMode = .alias
       }
-      _ = try send(startup)
+      do {
+        _ = try send(startup)
+      } catch where p.interceptor != nil {
+        throw Failure(
+          L(
+            "Trino 代理启动失败。请检查端口和拦截脚本。修改脚本后，需在「连接参数」中确认更改。",
+            "Could not start the Trino proxy. Check the port and interceptor script. Confirm any script changes in Connection Settings."))
+      }
     } catch {
       close()
       throw error
@@ -156,6 +199,18 @@ private final class Worker {
           "Could not start or update the proxy. Check the port and configuration."))
     }
     return Int(value)
+  }
+
+  func debug(_ command: DebugCommand) throws -> DebugSnapshot {
+    guard isRunning, let channel else {
+      throw Failure(L("代理进程已退出", "The proxy process has exited."))
+    }
+    let snapshot = try channel.debug(command)
+    guard snapshot.mode == (command == .read || command == .clear ? debugMode : command) else {
+      throw Failure(L("代理调试模式已变化。", "The proxy debug mode changed unexpectedly."))
+    }
+    debugMode = snapshot.mode
+    return snapshot
   }
 
   func close() {
@@ -284,15 +339,18 @@ final class Proxies {
 
   @discardableResult
   func open(
-    _ profiles: [Profile], pid: pid_t?, ttl: Int, restart: Bool = false, fromGUI: Bool = false,
+    _ profiles: [Profile], pid: pid_t?, ttl: Int?, restart: Bool = false, fromGUI: Bool = false,
     fixed: Bool = false
   ) throws -> [String:
     [String: String]]
   {
     try queue.sync {
       expire()
+      guard ttl.map({ (1...28800).contains($0) }) ?? (pid == nil) else {
+        throw Failure(L("请指定有效期限", "Specify a valid duration."))
+      }
       if fixed {
-        guard fromGUI, pid == nil, !restart, (1...28800).contains(ttl),
+        guard fromGUI, pid == nil, !restart,
           profiles.count == 1, let p = profiles.first, p.access == "session",
           let login = p.localLogin, login.issue(for: p.kind) == nil
         else {
@@ -315,7 +373,7 @@ final class Proxies {
       }
       var local = [String: [String: String]]()
       var started = [(String, String)]()
-      let until = Date().addingTimeInterval(TimeInterval(ttl))
+      let deadline = ttl.map { Date().addingTimeInterval(TimeInterval($0)) }
       do {
         for p in profiles {
           guard let spec = proxySpecs[p.kind], let port = p.port, (1024...65535).contains(port)
@@ -323,6 +381,13 @@ final class Proxies {
           let mode = pid != nil || fixed ? "session" : "loopback"
           guard p.access == mode, spec.accessModes.contains(mode) else {
             throw Failure(L("访问策略不匹配", "The access policies do not match."))
+          }
+          var until = deadline
+          if spec.supportsBucketMode, let token = p.values["token"], !token.isEmpty {
+            guard let expiry = InputField.expiryDate(p.values["expires"] ?? ""), expiry > Date() else {
+              throw Failure(L("临时凭据已过期或缺少有效期。", "Temporary credentials expired or have no valid expiry."))
+            }
+            until = min(until ?? expiry, expiry)
           }
           let worker: Worker
           if let existing = workers[p.name] {
@@ -341,7 +406,7 @@ final class Proxies {
           }
           let grant = UUID().uuidString.replacingOccurrences(of: "-", with: "")
           started.append((p.name, grant))
-          worker.grants[grant] = until
+          worker.grants[grant] = Worker.Grant(expires: until)
           guard mode == "session" else { continue }
           let name = p.name
           if let pid {
@@ -359,7 +424,7 @@ final class Proxies {
           let login = fixed ? p.localLogin : nil
           let secret = login?.password ?? (UUID().uuidString + UUID().uuidString)
           var message = GrantMessage(
-            id: grant, secret: secret, expires: Int64(until.timeIntervalSince1970.rounded(.up)),
+            id: grant, secret: secret, expires: until.map { Int64($0.timeIntervalSince1970.rounded(.up)) } ?? 0,
             username: login?.username)
           _ = try worker.send(message)
           if let group = p.http?.group, !group.isEmpty {
@@ -397,7 +462,9 @@ final class Proxies {
         remove(name)
         continue
       }
-      for (id, expiry) in w.grants where expiry <= now { drop(name, id) }
+      for (id, grant) in w.grants {
+        if let expiry = grant.expires, expiry <= now { drop(name, id) }
+      }
     }
     for (group, router) in routers {
       if !router.isRunning || (probeRouters && (try? router.send(["action": "status"])) == nil) {
@@ -421,22 +488,58 @@ final class Proxies {
       expire(probeRouters: true)
       var result = [RuntimeInfo]()
       for (name, w) in workers {
-        guard let n = try? w.send(["action": "status"]), let end = w.grants.values.min() else {
+        guard let n = try? w.send(["action": "status"]), !w.grants.isEmpty else {
           remove(name)
           continue
         }
+        let deadlines = w.grants.values.compactMap(\.expires)
         result.append(
           RuntimeInfo(
             id: w.id, name: name, kind: w.profile.kind, port: w.profile.port!,
             access: w.profile.access!, connections: n, source: w.source, started: w.started,
-            expires: Int64(end.timeIntervalSince1970),
+            expires: deadlines.min().map { Int64($0.timeIntervalSince1970) } ?? 0,
             sessions: w.profile.access == "session" ? w.grants.keys.sorted() : [],
-            version: w.profile.version, detail: w.profile.detail, fixedSession: w.fixedSession
+            version: w.profile.version, detail: w.profile.detail, fixedSession: w.fixedSession,
+            untilShutdown: deadlines.count < w.grants.count, debugMode: w.debugMode
           ))
       }
       return result.filter { workers[$0.name] != nil }.sorted { $0.name < $1.name }
     }
   }
+  private func debugWorker(_ id: String) throws -> Worker {
+    expire()
+    guard let worker = workers.values.first(where: { $0.id == id }) else {
+      throw Failure(L("代理未运行或实例已变更", "The proxy is no longer running or the instance has changed."))
+    }
+    return worker
+  }
+
+  func debugProfile(_ id: String) throws -> Summary {
+    try queue.sync { try debugWorker(id).profile }
+  }
+
+  func debug(_ id: String, command: DebugCommand) throws -> DebugSnapshot {
+    try queue.sync {
+      let worker = try debugWorker(id)
+      guard command != .detail || worker.profile.kind == "trino" else {
+        throw Failure(L("仅 Trino 支持详细日志。", "Detailed logs are only available for Trino."))
+      }
+      do { return try worker.debug(command) } catch {
+        // A partial reply must never be mistaken for a status or grant result.
+        remove(worker.profile.name)
+        throw error
+      }
+    }
+  }
+
+  func disableDebug() {
+    queue.sync {
+      for (name, worker) in workers where worker.debugMode != .off {
+        if (try? worker.debug(.off)) == nil { remove(name) }
+      }
+    }
+  }
+
   func revoke(_ grant: String) throws {
     try queue.sync {
       guard
@@ -478,4 +581,7 @@ final class Proxies {
     routers.removeAll()
   }
   func closeAll() { queue.sync { removeAll() } }
+  func isRunning(_ name: String) -> Bool { queue.sync { workers[name] != nil } }
+  func hasRunningProxies() -> Bool { queue.sync { !workers.isEmpty } }
+  func expireAfterWake() { queue.sync { expire() } }
 }

@@ -25,6 +25,15 @@ func L(_ chinese: String, _ english: String) -> String {
 }
 
 enum MacKMSVersion {
+  // Both signed bundles use the same numeric version and build number.
+  static let serviceBuild: String? = {
+    guard let info = Bundle.main.infoDictionary,
+      let version = info["CFBundleShortVersionString"] as? String,
+      let build = info["CFBundleVersion"] as? String
+    else { return nil }
+    return "\(version) (\(build))"
+  }()
+
   static var about: String {
     let info = Bundle.main.infoDictionary ?? [:]
     let number = info["CFBundleShortVersionString"] as? String ?? ""
@@ -51,7 +60,7 @@ struct LocalLogin: Codable, Equatable {
     proxySpecs[kind]?.localFields.contains("username") == true
   }
 
-  func issue(for kind: String) -> String? {
+  func issue(for kind: String, keepingPassword: Bool = false) -> String? {
     guard let spec = proxySpecs[kind], spec.accessModes.contains("session") else {
       return L("该代理不支持本地口令", "This proxy does not support local passwords.")
     }
@@ -75,7 +84,7 @@ struct LocalLogin: Codable, Equatable {
         return L("本地令牌请使用不含空格的可见 ASCII 字符", "Use visible ASCII characters without spaces.")
       }
     }
-    if password.isEmpty {
+    if password.isEmpty && !keepingPassword {
       return Self.usesUsername(kind)
         ? L("请输入本地口令", "Enter a local password.") : L("请输入本地令牌", "Enter a local token.")
     }
@@ -91,7 +100,7 @@ enum BucketMode: String, Codable {
 }
 
 struct Profile: Codable {
-  let name: String
+  var name: String
   let kind: String
   var values: [String: String]
   var port: Int?
@@ -101,6 +110,9 @@ struct Profile: Codable {
   var localLogin: LocalLogin?
   // Absent on older object-storage profiles, which always used the files alias.
   var bucketMode: BucketMode?
+  // A Trino policy is pinned to the script approved in Connection Settings.
+  var interceptor: String?
+  var interceptorSHA256: String?
   // Assigned only to an authorized, in-memory worker launch.
   var bindings: [String: String]?
   var socket: String?
@@ -112,7 +124,7 @@ struct Profile: Codable {
       name: name, kind: kind, fields: values.keys.sorted(), port: port, access: access,
       version: version, group: http?.group, detail: http?.summary,
       localUsername: localLogin?.username,
-      bucketMode: bucketMode)
+      bucketMode: bucketMode, interceptor: interceptor, interceptorSHA256: interceptorSHA256)
   }
 }
 
@@ -128,6 +140,17 @@ struct Summary: Codable, Identifiable {
   var detail: String?
   var localUsername: String?
   var bucketMode: BucketMode?
+  var interceptor: String?
+  var interceptorSHA256: String?
+}
+
+enum DebugCommand: String, Codable {
+  case off, basic, detail, read, clear
+}
+
+struct DebugSnapshot: Codable {
+  let mode: DebugCommand
+  let lines: [String]
 }
 
 struct RuntimeInfo: Codable, Identifiable {
@@ -144,6 +167,8 @@ struct RuntimeInfo: Codable, Identifiable {
   var version: String?
   var detail: String?
   var fixedSession: String?
+  var untilShutdown: Bool?
+  var debugMode: DebugCommand?
 }
 
 struct Request: Codable {
@@ -166,6 +191,11 @@ struct Request: Codable {
   var removedFields: [String]?
   var localLogin: LocalLogin?
   var bucketMode: BucketMode?
+  var newName: String?
+  var untilShutdown: Bool?
+  var interceptor: String?
+  var interceptorSHA256: String?
+  var debugMode: DebugCommand?
 }
 
 struct Reply: Codable {
@@ -177,6 +207,9 @@ struct Reply: Codable {
   var environments: [EnvironmentProfile]?
   var profileRefs: [String: String]?
   var http: HTTPConfig?
+  var serviceBuild: String?
+  var hasRunningProxies: Bool?
+  var debug: DebugSnapshot?
 }
 
 @objc(KMSAPI) protocol KMSAPI {

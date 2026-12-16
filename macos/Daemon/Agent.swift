@@ -59,17 +59,20 @@ final class Agent: NSObject, NSXPCListenerDelegate {
     return true
   }
   func start() {
-    let lock: (Notification) -> Void = { [service] _ in service.lock() }
-    for name in [
-      NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification,
-      NSWorkspace.screensDidSleepNotification,
-    ] {
-      NSWorkspace.shared.notificationCenter.addObserver(
-        forName: name, object: nil, queue: .main, using: lock)
+    let workspace = NSWorkspace.shared.notificationCenter
+    let lockScreen: (Notification) -> Void = { [service] _ in service.lockForScreen() }
+    for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification] {
+      workspace.addObserver(forName: name, object: nil, queue: .main, using: lockScreen)
     }
     DistributedNotificationCenter.default().addObserver(
-      forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main, using: lock
+      forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main, using: lockScreen
     )
+    workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) {
+      [service] _ in service.proxies.expireAfterWake()
+    }
+    for name in [NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.willPowerOffNotification] {
+      workspace.addObserver(forName: name, object: nil, queue: .main) { [service] _ in service.lock() }
+    }
     cli.resume()
     gui.resume()
   }

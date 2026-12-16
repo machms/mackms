@@ -40,7 +40,10 @@ func run(in io.Reader, out io.Writer) {
 		return
 	}
 	for {
-		var q core.Grant
+		var q struct {
+			core.Grant
+			Mode string
+		}
 		if err := dec.Decode(&q); err != nil {
 			if err != io.EOF {
 				ack(failure)
@@ -54,12 +57,27 @@ func run(in io.Reader, out io.Writer) {
 		valid := true
 		switch q.Action {
 		case "grant":
-			valid = r.Grant(q)
+			valid = r.Grant(q.Grant)
 		case "revoke":
 			valid = q.ID != ""
 			if valid {
 				r.Revoke(q.ID)
 			}
+		case "debug":
+			// Only debug replies have a payload after the length. All other
+			// commands, including failures, keep the four-byte response.
+			body, err := r.Debug.Command(q.Mode, cfg.Kind)
+			if err != nil {
+				valid = false
+				break
+			}
+			if ack(uint32(len(body))) != nil {
+				return
+			}
+			if n, err := out.Write(body); err != nil || n != len(body) {
+				return
+			}
+			continue
 		case "status":
 		default:
 			valid = false

@@ -4,6 +4,26 @@ struct EditItem: Identifiable {
   let id = UUID()
   let original: Summary?
   let kind: String
+
+  func aliasIssue(_ name: String, profiles: [Summary]) -> String? {
+    if name.isEmpty { return L("请输入别名。", "Enter an alias.") }
+    if kind == "http" && !EnvironmentProfile.validName(name) {
+      return L(
+        "HTTP 应用别名可用字母、数字、下划线和连字符，最多 128 个字符。",
+        "Use up to 128 letters, digits, underscores or hyphens for the HTTP app alias.")
+    }
+    if name.utf8.count > 128 || name.range(
+      of: #"^[A-Za-z0-9_][A-Za-z0-9_-]*(?:/[A-Za-z0-9_-]+)*\z"#, options: .regularExpression
+    ) == nil {
+      return L(
+        "别名可用字母、数字、下划线、连字符和分层路径，最多 128 个字符。",
+        "Use up to 128 letters, digits, underscores or hyphens. Separate path segments with /.")
+    }
+    if name != original?.name && profiles.contains(where: { $0.name == name }) {
+      return L("别名已存在。", "This alias is already in use.")
+    }
+    return nil
+  }
 }
 
 struct ConfigurationSheet: View {
@@ -117,18 +137,86 @@ struct SecretDraft {
   }
 }
 
+struct ProxyDraft {
+  let item: EditItem
+  var port: String
+  var access: String
+  var bucketMode: BucketMode
+  var temporary: Bool
+  var entries = [String: String]()
+
+  init(_ item: EditItem) {
+    self.item = item
+    let old = item.original
+    port = (old?.port ?? proxySpecs[item.kind]?.defaultPort).map(String.init) ?? ""
+    access = old?.access ?? defaultAccess
+    bucketMode = old.map { $0.bucketMode ?? .alias } ?? .original
+    temporary = old?.fields.contains("token") == true && item.kind != "env"
+    if old == nil && item.kind == "trino" { entries["auth"] = "PASSWORD" }
+  }
+
+  func portIssue(_ profiles: [Summary]) -> String? {
+    guard let number = Int(port), (1024...65535).contains(number) else {
+      return L("本地端口应为 1024 到 65535。", "Enter a local port from 1024 to 65535.")
+    }
+    if profiles.contains(where: { $0.port == number && $0.name != item.original?.name }) {
+      return L("本地端口已被其他配置使用。", "Another proxy already uses this local port.")
+    }
+    return nil
+  }
+
+  func retained(_ key: String) -> Bool {
+    entries[key] == nil && item.original?.fields.contains(key) == true
+  }
+
+  func required(_ field: InputField) -> Bool {
+    field.required
+      || (temporary && ["token", "expires"].contains(field.key))
+      || (!field.requiredWith.isEmpty
+        && (retained(field.requiredWith) || !(entries[field.requiredWith] ?? "").isEmpty))
+  }
+
+  func request(name: String, profiles: [Summary]) throws -> Request {
+    if let issue = item.aliasIssue(name, profiles: profiles) ?? portIssue(profiles) {
+      throw Failure(issue)
+    }
+    guard let spec = proxySpecs[item.kind], !spec.fields.isEmpty else {
+      throw Failure(L("请选择代理类型。", "Select a proxy type."))
+    }
+    guard spec.accessModes.contains(access) else {
+      throw Failure(L("此代理不支持所选访问策略。", "This proxy does not support the selected access policy."))
+    }
+    if let old = item.original, entries.isEmpty, old.access == access, old.port == Int(port),
+      !spec.supportsBucketMode || (old.bucketMode ?? .alias) == bucketMode
+    {
+      throw Failure(L("配置没有变化。", "No changes to save."))
+    }
+    var changed = [String: String]()
+    for field in spec.fields where !retained(field.key) {
+      let typed = entries[field.key] ?? ""
+      let value = item.original == nil && typed.isEmpty ? field.preset : typed
+      if value.isEmpty {
+        if required(field) {
+          throw Failure(L("请填写「\(field.label)」。", "Enter a value for “\(field.label)”."))
+        }
+      } else {
+        try field.validate(value)
+      }
+      changed[field.key] = value
+    }
+    return Request(
+      action: "save", name: name, kind: item.kind, version: item.original?.version, values: changed,
+      port: Int(port), access: access, bucketMode: spec.supportsBucketMode ? bucketMode : nil)
+  }
+}
+
 struct Editor: View {
   let back: (() -> Void)?
-  @State private var temporary = false
   let item: EditItem
   @EnvironmentObject private var model: Manager
   @Environment(\.dismiss) private var dismiss
   @State private var name: String
-  @State private var kind: String
-  @State private var port: String
-  @State private var access: String
-  @State private var bucketMode: BucketMode
-  @State private var entries = [String: String]()
+  @State private var proxy: ProxyDraft
   @State private var secret: SecretDraft
   @State private var addingField = false
   @State private var pendingField: String?
@@ -141,14 +229,10 @@ struct Editor: View {
     self.item = item
     let old = item.original
     _name = State(initialValue: old?.name ?? "")
-    _temporary = State(initialValue: old?.fields.contains("token") == true && item.kind != "env")
-    _kind = State(initialValue: item.kind)
-    _port = State(
-      initialValue: (old?.port ?? proxySpecs[item.kind]?.defaultPort).map(String.init) ?? "")
-    _access = State(initialValue: old?.access ?? defaultAccess)
-    _bucketMode = State(initialValue: old.map { $0.bucketMode ?? .alias } ?? .original)
+    _proxy = State(initialValue: ProxyDraft(item))
     _secret = State(initialValue: SecretDraft(item.kind == "env" ? old : nil))
   }
+  private var kind: String { item.kind }
   private var spec: ProtocolSpec? { proxySpecs[kind] }
   private var objectStorage: Bool { spec?.supportsBucketMode == true }
   private var title: String {
@@ -163,54 +247,7 @@ struct Editor: View {
     if kind == "env" { return L("可注入字段", "Fields for Injection") }
     return objectStorage ? L("上游信息", "Upstream") : L("上游信息 · 仅代理", "Upstream · Proxy Only")
   }
-  private var validAlias: Bool {
-    name.utf8.count <= 128
-      && name.range(
-        of: #"^[A-Za-z0-9_][A-Za-z0-9_-]*(?:/[A-Za-z0-9_-]+)*\z"#, options: .regularExpression)
-        != nil
-  }
-  private var duplicate: Bool {
-    item.original == nil && model.profiles.contains { $0.name == name }
-  }
-  private var conflict: Bool {
-    guard spec != nil, let number = Int(port) else { return false }
-    return model.profiles.contains { $0.port == number && $0.name != item.original?.name }
-  }
-  private var proxyFields: [InputField] { spec?.fields ?? [] }
-
-  private func retained(_ key: String) -> Bool {
-    entries[key] == nil && item.original?.fields.contains(key) == true
-  }
-
-  private func value(_ field: InputField) -> String {
-    let typed = entries[field.key] ?? ""
-    return item.original == nil && typed.isEmpty ? field.preset : typed
-  }
-
-  private func required(_ field: InputField) -> Bool {
-    field.required
-      || (temporary && ["token", "expires"].contains(field.key))
-      || (!field.requiredWith.isEmpty
-        && (retained(field.requiredWith) || !(entries[field.requiredWith] ?? "").isEmpty))
-  }
-
-  private var complete: Bool {
-    guard !conflict, validAlias, !duplicate else { return false }
-    if kind == "env" { return secret.complete }
-    guard !proxyFields.isEmpty, (1024...65535).contains(Int(port) ?? 0),
-      spec?.accessModes.contains(access) == true
-    else {
-      return false
-    }
-    for field in proxyFields where required(field) {
-      if !retained(field.key) && value(field).isEmpty { return false }
-    }
-    if let old = item.original {
-      return !entries.isEmpty || old.access != access || old.port != Int(port)
-        || (objectStorage && (old.bucketMode ?? .alias) != bucketMode)
-    }
-    return true
-  }
+  private var aliasIssue: String? { item.aliasIssue(name, profiles: model.profiles) }
 
   private func secretRow(_ key: String) -> some View {
     LabeledContent(key) {
@@ -244,22 +281,22 @@ struct Editor: View {
   @ViewBuilder private func input(_ field: InputField) -> some View {
     let key = field.key
     let label = field.label
-    let binding = Binding(get: { entries[key] ?? "" }, set: { entries[key] = $0 })
-    if retained(key) {
+    let binding = Binding(get: { proxy.entries[key] ?? "" }, set: { proxy.entries[key] = $0 })
+    if proxy.retained(key) {
       LabeledContent(label) {
         Text(L("已配置", "Configured")).foregroundStyle(.secondary)
-        Button(L("替换", "Replace")) { entries[key] = "" }
+        Button(L("替换", "Replace")) { proxy.entries[key] = "" }
       }
     } else if field.type == .select && !field.sensitive {
       Picker(label, selection: binding) {
-        Text(required(field) ? L("请选择", "Select") : L("可选", "Optional")).tag("")
+        Text(proxy.required(field) ? L("请选择", "Select") : L("可选", "Optional")).tag("")
         ForEach(field.options, id: \.self) { Text($0).tag($0) }
       }
     } else {
       let prompt =
         item.original == nil && !field.preset.isEmpty
         ? L("留空使用 \(field.preset)", "Leave blank for \(field.preset)")
-        : (required(field) ? L("必填", "Required") : L("可选", "Optional"))
+        : (proxy.required(field) ? L("必填", "Required") : L("可选", "Optional"))
       if field.sensitive {
         SecureField(label, text: binding, prompt: Text(prompt))
       } else {
@@ -279,23 +316,22 @@ struct Editor: View {
     problem = nil
   }
   private func clearValues() {
-    entries.removeAll()
+    proxy.entries.removeAll()
     secret = SecretDraft(nil)
   }
-  private func proxyRequest() -> Request {
-    let changed = Dictionary(
-      uniqueKeysWithValues: proxyFields.compactMap { field -> (String, String)? in
-        if retained(field.key) { return nil }
-        return (field.key, value(field))
-      })
-    return Request(
-      action: "save", name: name, kind: kind, version: item.original?.version, values: changed,
-      port: Int(port), access: access, bucketMode: objectStorage ? bucketMode : nil)
-  }
   private func save() {
+    guard !saving else { return }
+    let q: Request
+    do {
+      q = kind == "env" ? secret.request(name: name) : try proxy.request(name: name, profiles: model.profiles)
+    } catch {
+      problem = (error as? Failure)?.message ?? L("请检查代理配置。", "Check the proxy configuration.")
+      return
+    }
+    problem = nil
     saving = true
-    let q = kind == "env" ? secret.request(name: name) : proxyRequest()
     Task {
+      defer { saving = false }
       if await model.perform(q) {
         clearValues()
         dismiss()
@@ -303,7 +339,6 @@ struct Editor: View {
         problem = model.failure ?? L("服务正在更新，请重试", "The service is busy. Try again.")
         model.failure = nil
       }
-      saving = false
     }
   }
 
@@ -314,7 +349,7 @@ struct Editor: View {
         Spacer()
         if let back {
           Button(L("更换协议", "Change Protocol")) {
-            entries.removeAll()
+            proxy.entries.removeAll()
             back()
           }.disabled(saving)
         }
@@ -325,30 +360,22 @@ struct Editor: View {
             L("别名", "Alias"), text: $name, prompt: Text(kind == "env" ? "dev/billing" : "dev-" + kind)
           )
             .disabled(item.original != nil)
-          if duplicate {
-            Text(L("别名已存在。", "This alias is already in use.")).foregroundStyle(.red)
-          } else if !name.isEmpty && !validAlias {
-            Text(
-              L(
-                "别名可用字母、数字、下划线、连字符和分层路径。",
-                "Use letters, digits, underscores, and hyphens. Separate path segments with /.")
-            ).foregroundStyle(.red)
+          if !name.isEmpty, let aliasIssue {
+            Text(aliasIssue).foregroundStyle(.red)
           }
           if kind != "env" {
-            TextField(L("本地端口", "Local Port"), text: $port)
-            if !(1024...65535).contains(Int(port) ?? 0) {
-              Text(L("本地端口应为 1024 到 65535。", "Enter a local port from 1024 to 65535.")).foregroundStyle(.red)
-            } else if conflict {
-              Text(L("本地端口已被其他配置使用。", "Another proxy already uses this local port.")).foregroundStyle(.red)
+            TextField(L("本地端口", "Local Port"), text: $proxy.port)
+            if let issue = proxy.portIssue(model.profiles) {
+              Text(issue).foregroundStyle(.red)
             }
             if let spec, spec.accessModes.count > 1 {
-              Picker(L("访问策略", "Access Policy"), selection: $access) {
+              Picker(L("访问策略", "Access Policy"), selection: $proxy.access) {
                 ForEach(spec.accessModes, id: \.self) { mode in
                   Text(mode == "session" ? L("口令认证", "Password") : L("免密", "Passwordless")).tag(mode)
                 }
               }.pickerStyle(.segmented)
             }
-            if access == "loopback" {
+            if proxy.access == "loopback" {
               Text(
                 L(
                   "启动后，能访问该端口的所有本机程序均可借用上游权限。",
@@ -369,11 +396,11 @@ struct Editor: View {
               ).foregroundStyle(.secondary)
             }
             if objectStorage {
-              Picker(L("客户端桶名", "Client Bucket"), selection: $bucketMode) {
+              Picker(L("客户端桶名", "Client Bucket"), selection: $proxy.bucketMode) {
                 Text(L("使用原桶名", "Original name")).tag(BucketMode.original)
                 Text(L("别名 files（实验性）", "files alias (experimental)")).tag(BucketMode.alias)
               }.pickerStyle(.segmented)
-              Text(bucketMode == .original
+              Text(proxy.bucketMode == .original
                   ? L(
                     "客户端可见真实桶名，列表响应原样返回。",
                     "Clients see the original bucket name. List responses pass through unchanged.")
@@ -404,13 +431,13 @@ struct Editor: View {
               Label(L("添加字段", "Add Field"), systemImage: "plus")
             }
           } else {
-            ForEach(proxyFields, id: \.key) { field in
+            ForEach(spec?.fields ?? [], id: \.key) { field in
               if field.key == "token" {
-                Toggle(L("临时凭据", "Temporary Credentials"), isOn: $temporary).onChange(of: temporary) { on in
-                  for key in ["token", "expires"] { entries[key] = on ? nil : "" }
+                Toggle(L("临时凭据", "Temporary Credentials"), isOn: $proxy.temporary).onChange(of: proxy.temporary) { on in
+                  for key in ["token", "expires"] { proxy.entries[key] = on ? nil : "" }
                 }
               }
-              if temporary || !["expires", "token"].contains(field.key) {
+              if proxy.temporary || !["expires", "token"].contains(field.key) {
                 input(field)
               }
             }
@@ -433,9 +460,9 @@ struct Editor: View {
             .foregroundStyle(.red)
         }
         Spacer()
-        Button(L("取消", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
+        Button(L("取消", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
         Button(L("保存", "Save")) { save() }.buttonStyle(.borderedProminent).disabled(
-          !complete || saving || model.busy)
+          saving || (kind == "env" && (aliasIssue != nil || !secret.complete || model.busy)))
       }
     }.padding(20).frame(width: 520, height: kind == "trino" ? 640 : 590)
       .sheet(isPresented: $addingField, onDismiss: finishAddingField) {
@@ -447,7 +474,7 @@ struct Editor: View {
           while model.profiles.contains(where: { $0.port == candidate }) && candidate < 65535 {
             candidate += 1
           }
-          port = String(candidate)
+          proxy.port = String(candidate)
         }
       }
       .onDisappear { clearValues() }

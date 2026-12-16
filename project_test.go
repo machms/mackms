@@ -321,6 +321,57 @@ func TestYAMLSafeMappings(t *testing.T) {
 	}
 }
 
+func TestProxyLifetimeAndRename(t *testing.T) {
+	var sent []request
+	send := func(q request) (reply, error) {
+		if q.Action == "status" {
+			return reply{Profiles: []summary{
+				{Name: "cache", Kind: "redis", Version: "v1"},
+				{Name: "secret", Kind: "env", Version: "v2"},
+			}}, nil
+		}
+		sent = append(sent, q)
+		return reply{}, nil
+	}
+	for _, bad := range []string{
+		"proxy rename cache", "proxy rename cache cache", "proxy rename cache new/invalid/",
+		"proxy rename secret web", "proxy rename cache new --port 1122",
+		"proxy start cache --until-shutdown", "proxy restart cache --ttl 1s --until-shutdown",
+		"proxy restart cache --until-shutdown --ttl 1h", "proxy restart cache --until-shutdown --until-shutdown",
+		"proxy restart cache --ttl 9h", "proxy restart cache --ttl 0s",
+	} {
+		if err := cli(strings.Fields(bad), send); err == nil || len(sent) > 0 {
+			t.Fatal("accepted", bad)
+		}
+	}
+	for _, test := range []struct {
+		args string
+		want request
+	}{
+		{"proxy rename cache dev/cache", request{Action: "rename-proxy", Name: "cache", NewName: "dev/cache", Version: "v1"}},
+		{"proxy start cache --access loopback", request{Action: "start", Access: "loopback", Names: []string{"cache"}, TTL: 1800}},
+		{"proxy restart cache --ttl 8h", request{Action: "restart", Access: "loopback", Names: []string{"cache"}, TTL: 28800}},
+		{"proxy start cache --access loopback --until-shutdown", request{Action: "start", Access: "loopback", Names: []string{"cache"}, UntilShutdown: true}},
+		{"proxy restart cache --until-shutdown", request{Action: "restart", Access: "loopback", Names: []string{"cache"}, UntilShutdown: true}},
+	} {
+		sent = nil
+		if err := cli(strings.Fields(test.args), send); err != nil || len(sent) != 1 || !reflect.DeepEqual(sent[0], test.want) {
+			t.Fatalf("%s sent %v: %v", test.args, sent, err)
+		}
+		if test.want.UntilShutdown {
+			data, err := json.Marshal(sent[0])
+			if err != nil || strings.Contains(string(data), "ttl") || !strings.Contains(string(data), "\"untilShutdown\":true") {
+				t.Fatal("ambiguous continuous grant")
+			}
+		}
+	}
+	continuous := expiryLabel(runtimeInfo{UntilShutdown: true})
+	mixed := expiryLabel(runtimeInfo{UntilShutdown: true, Expires: 123456789})
+	if continuous == "-" || strings.Contains(continuous, ":") || !strings.Contains(mixed, continuous) || !strings.Contains(mixed, ":") {
+		t.Fatal("unexpected continuous expiry", continuous, mixed)
+	}
+}
+
 func TestTrinoCLI(t *testing.T) {
 	var saved request
 	send := func(q request) (reply, error) { saved = q; return reply{}, nil }
@@ -338,6 +389,13 @@ func TestTrinoCLI(t *testing.T) {
 		saved.Values["port"] != "8443" || saved.Values["auth"] != "PASSWORD" ||
 		saved.Values["catalog"] != "hive" || saved.Values["schema"] != "sales" {
 		t.Fatal("unexpected Trino configuration")
+	}
+	for _, message := range []string{"代理类型、本地端口或访问策略无效", "Invalid proxy type, local port or access policy."} {
+		oldAgent := func(request) (reply, error) { return reply{}, errors.New(message) }
+		err := edit("proxy", "add", []string{"analytics", "--type", "trino"}, oldAgent, read)
+		if err == nil || !strings.Contains(err.Error(), "MacKMS") {
+			t.Fatal("legacy service mismatch should suggest updating the service")
+		}
 	}
 	const project = "version: 1\nscripts: {sql: [python, query.py]}\nproxies: {trino: {name: analytics}}\n"
 	refs := references{}

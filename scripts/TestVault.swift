@@ -14,8 +14,9 @@ final class TestVault: Storage {
     return p
   }
   func list() throws -> [Summary] { items.values.map(\.summary) }
-  func save(_ p: Profile, creating: Bool) throws {
-    guard creating == (items[p.name] == nil) else { throw Failure("conflict") }
+  func save(_ p: Profile, replacing original: String?) throws {
+    guard original == p.name || items[p.name] == nil else { throw Failure("conflict") }
+    if let original, items.removeValue(forKey: original) == nil { throw Failure("not found") }
     items[p.name] = p
   }
   func delete(_ name: String) throws { items.removeValue(forKey: name) }

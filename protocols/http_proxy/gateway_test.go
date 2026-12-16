@@ -196,6 +196,41 @@ func responseData(t *testing.T, r *http.Response) string {
 	}
 	return string(b)
 }
+
+func TestBasicDebugMetadata(t *testing.T) {
+	g, base := testGateway(t, sample(), transportFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Header.Get("Authorization") != "Bearer synthetic" {
+			t.Error("forwarded credential changed")
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("private-response"))}, nil
+	}))
+	if _, err := g.r.Debug.Command("basic", "http"); err != nil {
+		t.Fatal(err)
+	}
+	res := invoke(t, base, "POST", "/eu/orders/42?key=private-query", "orders.test", "test-token",
+		`{"items":[{"id":"[[kms:USER]]"}],"memo":"private-body"}`,
+		map[string]string{"Content-Type": "application/json", "Authorization": "Bearer [[kms:API_KEY]]"})
+	if got := responseData(t, res); got != "private-response" {
+		t.Fatal("response changed")
+	}
+	res = invoke(t, base, "GET", "/health", "orders.test", "invalid-token", "", nil)
+	res.Body.Close()
+	body, err := g.r.Debug.Command("read", "http")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"connection.open conn=1", "http.forward conn=1", "http.response conn=1 status=200", "http.error conn=2 code=41001"} {
+		if !strings.Contains(string(body), want) {
+			t.Error("missing event", want)
+		}
+	}
+	for _, hidden := range []string{"invalid-token", "test-token", "synthetic", "API_KEY", "private-", "orders", "Authorization"} {
+		if strings.Contains(string(body), hidden) {
+			t.Error("debug log exposed a secret or request content")
+		}
+	}
+}
+
 func TestRealHTTP(t *testing.T) {
 	var hits atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

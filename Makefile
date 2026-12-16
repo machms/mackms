@@ -9,10 +9,13 @@ DMG_PYTHON := python3 -B
 ifeq ($(DMG_NO_FINDER),1)
 DMG_PYTHON := uv run --no-project --with ds-store==1.3.4 --with mac-alias==2.2.4 python3 -B
 endif
-.PHONY: build dmg dmg-preview release release-dmg notarize provision generate check-generated test isolation ipc-test worker-test ui-test trino-test
+.PHONY: build bump-patch dmg dmg-preview release release-dmg notarize provision generate check-generated test isolation ipc-test worker-test ui-test trino-test
 
 build:
 	bash scripts/build.sh
+
+bump-patch:
+	python3 -B scripts/bump_version.py
 
 dmg: build
 	$(DMG_PYTHON) scripts/package_dmg.py

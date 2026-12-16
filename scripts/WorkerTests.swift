@@ -61,7 +61,12 @@ import Foundation
     try checkHTTP(workers, path: path, team: args[1], port: http.port!, pid: pid)
     // Exercise the authorized proxy:// mapping, including a live mode change.
     let store = TestVault()
-    let service = Service(vault: store, proxies: workers) { _ in }
+    var allow = true
+    var prompts = [String]()
+    let service = Service(vault: store, proxies: workers) { reason in
+      prompts.append(reason)
+      if !allow { throw Failure("cancel") }
+    }
     for p in profiles where ["s3", "aliyun-oss"].contains(p.kind) {
       let save = Request(
         action: "save", name: p.name, kind: p.kind, values: p.values, port: p.port,
@@ -85,6 +90,45 @@ import Foundation
     try check(
       first.count == profiles.count && workers.snapshot().count == profiles.count,
       "incomplete startup")
+    let liveProxies = workers.snapshot()
+    let trino = liveProxies.first { $0.kind == "trino" }!
+    func debug(_ command: DebugCommand, id: String? = nil, cli: Bool = false) throws -> DebugSnapshot {
+      let request = Request(action: "debug", name: id ?? trino.id, debugMode: command)
+      let reply = try service.handle(request, cli: cli, pid: pid)
+      guard let log = reply.debug else { throw Failure("debug log missing") }
+      return log
+    }
+    let previousPrompts = prompts.count
+    for live in liveProxies {
+      try check(try debug(.read, id: live.id).mode == .off, "debug on by default")
+      try check(try debug(.basic, id: live.id).lines.isEmpty, "basic log not empty")
+      try expectFailure { _ = try debug(.read, id: live.id, cli: true) }
+      if live.kind != "trino" { try expectFailure { _ = try debug(.detail, id: live.id) } }
+    }
+    try expectFailure { _ = try debug(.read, id: trino.name) }
+    try expectFailure { _ = try debug(.detail, cli: true) }
+    try check(prompts.count == previousPrompts, "invalid debug request reached authentication")
+    allow = false
+    try expectFailure { _ = try debug(.detail) }
+    allow = true
+    try check(try debug(.read).mode == .basic, "cancelled detail request took effect")
+    try check(try debug(.detail).mode == .detail, "Trino detail log unavailable")
+    try check(prompts.count == previousPrompts + 2 && prompts.last!.contains(trino.name), "detail log authorization")
+    let secret = "sample-local-debug"
+    try check(try probeHTTP(trino.port, app: "test", token: secret) == 42001, "unexpected test response")
+    let lines = try debug(.read).lines
+    try check(!lines.isEmpty && !lines.joined().contains(secret), "missing log or leaked credential")
+    let listing = try service.handle(Request(action: "status"), cli: true, pid: pid)
+    try check(listing.debug == nil, "logs sent in normal status")
+    try check(try debug(.clear).lines.isEmpty, "log not cleared")
+    try check(try debug(.read).mode == .detail, "clear changed debug mode")
+    service.lockForScreen()
+    try expectFailure { _ = try debug(.read) }
+    _ = try service.handle(Request(action: "unlock"), cli: false, pid: pid)
+    for live in liveProxies {
+      let log = try debug(.read, id: live.id)
+      try check(log.mode == .off && log.lines.isEmpty, "log survived screen lock")
+    }
     for p in profiles {
       let fields = first[p.name]!
       if p.kind == "http" {
@@ -149,5 +193,66 @@ import Foundation
     try check(original != nil && current != nil && original?.id != current, "restart failed")
     usleep(1_200_000)
     try check(workers.snapshot().isEmpty, "expired listener")
+    try expectFailure { try workers.open([cache], pid: getpid(), ttl: nil) }
+    store.items[standalone.name] = standalone
+    let continuous = Request(
+      action: "start", access: "loopback", names: [standalone.name], untilShutdown: true)
+    var bad = continuous
+    bad.ttl = 1
+    try expectFailure { _ = try service.handle(bad, cli: true, pid: pid) }
+    bad = continuous
+    bad.untilShutdown = nil
+    try expectFailure { _ = try service.handle(bad, cli: true, pid: pid) }
+    _ = try service.handle(continuous, cli: true, pid: pid)
+    let live = workers.snapshot().first
+    try check(live?.untilShutdown == true && live?.expires == 0, "continuous loopback grant missing")
+    let rename = Request(
+      action: "rename-proxy", name: standalone.name, version: standalone.version, newName: "new-redis")
+    try expectFailure { _ = try service.handle(rename, cli: false, pid: pid) }
+    service.lockForScreen()
+    try check(workers.snapshot().first?.id == live?.id, "screen lock ended loopback access")
+    _ = try service.handle(Request(action: "unlock"), cli: false, pid: pid)
+    let restart = Request(action: "restart", access: "loopback", names: continuous.names, untilShutdown: true)
+    _ = try service.handle(restart, cli: true, pid: pid)
+    let restarted = workers.snapshot().first
+    try check(restarted?.untilShutdown == true && restarted?.id != live?.id, "continuous restart failed")
+    try workers.stop(standalone.name, byID: false)
+    _ = try service.handle(rename, cli: false, pid: pid)
+    try check(store.items["new-redis"]?.port == standalone.port, "rename after stopping")
+    let renamed = try store.get("new-redis")
+    _ = try service.handle(
+      Request(action: "start", access: "loopback", names: [renamed.name], untilShutdown: true),
+      cli: false, pid: pid)
+    let otherPort = profiles.first { $0.kind == "mysql" }!.port!
+    let update = Request(
+      action: "update-connection", name: renamed.name, version: renamed.version, port: otherPort,
+      access: "session", localLogin: LocalLogin(username: "test", password: "fixed-test"))
+    try expectFailure { _ = try service.handle(update, cli: true, pid: pid) }
+    try check(workers.isRunning(renamed.name), "rejected update stopped the proxy")
+    _ = try service.handle(update, cli: false, pid: pid)
+    try check(workers.snapshot().isEmpty, "old access remained after updating connection settings")
+    let updated = try store.get(renamed.name)
+    try check(updated.values == renamed.values && updated.localLogin == update.localLogin,
+              "local update changed upstream or lost credentials")
+    _ = try service.handle(
+      Request(action: "start-local", name: updated.name, version: updated.version, untilShutdown: true),
+      cli: false, pid: pid)
+    let moved = workers.snapshot().first
+    try check(moved?.port == otherPort && moved?.fixedSession != nil, "new local settings not active on restart")
+    try workers.stop(renamed.name, byID: false)
+    var temporary = profiles.first { $0.kind == "s3" }!
+    temporary.values["token"] = "temporary"
+    temporary.localLogin = LocalLogin(password: "sample-fixed")
+    let expiry = Date().addingTimeInterval(3)
+    temporary.values["expires"] = ISO8601DateFormatter().string(from: expiry)
+    try workers.open([temporary], pid: nil, ttl: nil, fromGUI: true, fixed: true)
+    let bounded = workers.snapshot().first
+    try check(bounded?.untilShutdown == false && bounded?.expires == Int64(expiry.timeIntervalSince1970),
+              "continuous login outlived upstream credentials")
+    service.lockForScreen()
+    usleep(3_100_000)
+    workers.expireAfterWake()
+    try check(workers.snapshot().isEmpty, "STS listener survived expiration")
+    try expectFailure { try workers.open([temporary], pid: nil, ttl: nil, fromGUI: true, fixed: true) }
   }
 }

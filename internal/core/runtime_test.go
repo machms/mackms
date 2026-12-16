@@ -5,6 +5,7 @@ import (
 	"net"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/machms/mackms/internal/session"
@@ -91,6 +92,48 @@ func TestGrantPublicationAndCleanup(t *testing.T) {
 	if !r.Closed() || closed != 1 || reopened.Stop() || len(r.expiry) != 0 || r.Grant(grant) {
 		t.Fatal("runtime shutdown left a grant timer alive")
 	}
+}
+
+func TestUntilStoppedGrantAlongsideTimedSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := New(Profile{Access: "session"})
+		defer r.Close()
+		fixed := Grant{ID: "local", Username: "orders", Secret: "saved", Expires: 0}
+		cli := Grant{ID: "run", Secret: "temporary", Expires: time.Now().Add(8 * time.Hour).Unix()}
+		if !r.Grant(fixed) || !r.Grant(cli) {
+			t.Fatal("could not start both grants")
+		}
+		connect := func(user, secret string) net.Conn {
+			t.Helper()
+			c, peer := net.Pipe()
+			t.Cleanup(func() { peer.Close() })
+			if !r.Sessions.Track(c) || !r.Sessions.Authorize(c, user, secret) {
+				t.Fatal("connection rejected")
+			}
+			return c
+		}
+		direct := connect(fixed.Username, fixed.Secret)
+		temporary := connect(cli.ID, cli.Secret)
+		time.Sleep(24 * time.Hour)
+		synctest.Wait()
+		if r.Sessions.Context(temporary).Err() == nil || r.Sessions.Context(direct).Err() != nil ||
+			r.Sessions.Count() != 1 || !r.Sessions.Authorize(direct, fixed.Username, fixed.Secret) {
+			t.Fatal("only the timed grant should expire")
+		}
+		if _, ok := r.Sessions.Lookup(cli.ID); ok {
+			t.Fatal("expired grant still authenticates")
+		}
+		connect(fixed.Username, fixed.Secret)
+		r.Revoke(fixed.ID)
+		if _, ok := r.Sessions.Lookup(fixed.Username); ok || r.Sessions.Count() != 0 || !r.Grant(fixed) {
+			t.Fatal("revoked credentials or connections survived")
+		}
+		connect(fixed.Username, fixed.Secret)
+		r.Close()
+		if _, ok := r.Sessions.Lookup(fixed.Username); ok || r.Sessions.Count() != 0 || r.Grant(fixed) {
+			t.Fatal("shutdown left fixed access active")
+		}
+	})
 }
 
 type transientListener struct {

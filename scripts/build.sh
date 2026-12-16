@@ -41,6 +41,8 @@ for size in 16 32 128 256 512; do
         --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$iconset" -o "$app/Resources/AppIcon.icns"
+mkdir -p "$app/Resources/Interceptors"
+install -m 644 macos/Resources/Interceptors/{read_only,allowlist}.py "$app/Resources/Interceptors/"
 install -m 755 scripts/install-mkms.sh "$app/Resources/install-mkms.sh"
 
 # Provisioning is only requested when explicitly passed on the command line.
@@ -48,11 +50,22 @@ xcodebuild -project macos/KMS.xcodeproj -scheme kmsd -configuration Release \
     -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath "$derived" \
     DEVELOPMENT_TEAM="$team" "$@" -quiet build
 ditto "$derived/Build/Products/Release/kmsd.app" "$app/Helpers/kmsd.app"
-version=$(plutil -extract CFBundleShortVersionString raw "$app/Helpers/kmsd.app/Contents/Info.plist")
+daemon_info="$app/Helpers/kmsd.app/Contents/Info.plist"
+version=$(plutil -extract CFBundleShortVersionString raw "$daemon_info")
+build_number=$(plutil -extract CFBundleVersion raw "$daemon_info")
 swiftc -module-cache-path build/ModuleCache -target "$(uname -m)-apple-macos13.0" \
     -O -parse-as-library -o "$app/MacOS/MacKMS" macos/Shared/*.swift macos/App/*.swift
 go build -trimpath -ldflags="-X main.buildVersion=$version$suffix" -o "$app/Helpers/mkms" .
 go build -trimpath -o "$app/Helpers/kms-proxy" ./cmd/kms-proxy
+
+# Bundle dependency notices with the SQL parser in both builds.
+notices="$app/Resources/SQL-Licenses"
+mkdir -p "$notices"
+for module in github.com/bytebase/parser github.com/antlr4-go/antlr/v4 golang.org/x/exp golang.org/x/text; do
+    install -m 644 "$(go list -m -f '{{.Dir}}' "$module")/LICENSE" "$notices/${module//\//-}.txt"
+done
+# The Trino grammar carries the Apache 2.0 license.
+install -m 644 "$(go list -m -f '{{.Dir}}' github.com/aws/aws-sdk-go-v2)/LICENSE.txt" "$notices/Apache-2.0.txt"
 
 bash scripts/build-python.sh "$app" "$identity" "$team" "$timestamp"
 
@@ -64,7 +77,7 @@ cat > "$app/Info.plist" <<PLIST
 <key>CFBundleIdentifier</key><string>$base.gui</string>
 <key>CFBundleExecutable</key><string>MacKMS</string>
 <key>CFBundleIconFile</key><string>AppIcon.icns</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleVersion</key><string>$build_number</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>MacKMSVersion</key><string>$version$suffix</string>

@@ -55,6 +55,10 @@ type replacement struct {
 type page struct {
 	links        links
 	replacements []replacement
+	// A slice of the already buffered page. Never sample the whole response,
+	// which also contains upstream continuation URLs and internal diagnostics.
+	previewKey string
+	preview    []byte
 }
 
 // Decode only the outer object. Keep byte offsets so data, big integers,
@@ -84,6 +88,15 @@ func parsePage(raw []byte, authority string) (page, error) {
 			// the client to download segments from third-party hosts.
 			if value[0] != '[' && !bytes.Equal(value, []byte("null")) {
 				return p, errPage
+			}
+			if value[0] == '[' && p.previewKey != "error" {
+				p.previewKey = name
+				p.preview = raw[d.InputOffset()-int64(len(value)) : d.InputOffset()]
+			}
+		case "stats", "error", "updateCount":
+			if value[0] != 'n' && (p.preview == nil || name == "error" || name == "updateCount" && p.previewKey == "stats") {
+				p.previewKey = name
+				p.preview = raw[d.InputOffset()-int64(len(value)) : d.InputOffset()]
 			}
 		case "nextUri", "partialCancelUri":
 			if bytes.Equal(value, []byte("null")) {

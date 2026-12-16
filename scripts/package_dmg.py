@@ -260,7 +260,8 @@ def main():
     version = package_version(info, release)
     binary = app / "Contents/MacOS" / info["CFBundleExecutable"]
     arch = check_output(["lipo", "-archs", binary], text=True).strip().replace(" ", "-")
-    name = f"MacKMS-preview-{arch}.dmg" if args.preview else f"MacKMS-{version}-{arch}.dmg"
+    variant = "-preview" if args.preview else ""
+    name = f"MacKMS-{version}{variant}-{arch}.dmg"
     with TemporaryDirectory(dir=BUILD, prefix="dmg-") as work:
         temp = Path(work)
         stage, mount, image = temp / "stage", temp / "mount", temp / name
