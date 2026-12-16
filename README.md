@@ -2,15 +2,15 @@
 
 原生 SwiftUI 应用和 `mkms` 命令行共用当前登录用户的后台服务 `kmsd`。可注入的密钥与仅供代理使用的连接配置分开管理。只有 `kmsd` 配有项目专属的 Data Protection Keychain 访问组。
 
-[协议一览](docs/protocols.md) · [HTTP 使用说明](docs/http-usage.md) · [新增协议指南](docs/develop-protocol.md) · [许可证](LICENSE)
+[协议一览](docs/protocols.md) · [HTTP 使用说明](docs/http-usage.md) · [许可证](LICENSE)
 
 支持邮箱 `help@machms.dev`
 
 ## 首次使用
 
-1. 打开 DMG，将 `MacKMS.app` 拖入 `Applications`，推出镜像后从「应用程序」打开。开发时也可使用 `build/MacKMS.app`。
+1. 打开 DMG，将 `MacKMS.app` 拖入 `Applications`，推出镜像后从「应用程序」打开。
 2. 在应用里点「启用后台服务」。若系统要求确认，在「系统设置 → 通用 → 登录项与扩展」允许该后台项目。关闭管理窗口不会自动关掉已授权的代理。
-3. 命令行工具位于 `MacKMS.app/Contents/Helpers/mkms`。将同一份应用的工具目录加入当前终端的 `PATH`。从构建目录试用时，把第一行改为 `KMS_APP="$PWD/build/MacKMS.app"`。
+3. 命令行工具位于 `MacKMS.app/Contents/Helpers/mkms`。将同一份应用的工具目录加入当前终端的 `PATH`。
 
 ```sh
 KMS_APP=/Applications/MacKMS.app
@@ -33,7 +33,7 @@ LC_ALL=zh_CN.UTF-8 mkms help
 LC_ALL=en_US.UTF-8 mkms help
 ```
 
-当前内测发行版的 `mkms version` 输出为 `mkms 0.1.0-beta`，开发构建为 `mkms 0.1.0-beta-dev`。两种语言下的命令语法和版本号一致。
+可通过 `mkms version` 查看当前版本，两种语言下的命令语法和版本号一致。
 
 ## 只给一次命令注入
 
@@ -177,62 +177,6 @@ mkms proxy info dev-bucket
 启用实验性别名使用 `--bucket-mode alias`。未记录模式的旧配置继续使用 `files`，更新其他设置时保留已有选择。`mkms run` 的 `proxy://dev-bucket/bucket` 自动提供所选桶名。固定连接的客户端需同步修改桶名。
 
 会话模式需由请求拦截器添加 `X-KMS-Session`，值为 `session_token`。禁用 SDK 默认凭据链和自动区域发现。支持单对象读、查头、上传、Range 与 ListObjectsV2。暂不支持删除、分片、预签名 URL、`aws-chunked` 和回调。临时凭据到期后须更新。MacKMS 只通过 XPC 管理配置，对象存储转发保留原协议的 HTTP 方法与状态。
-
-## 开发协议模块
-
-[config/protocols.yaml](config/protocols.yaml) 是构建时的协议清单。每个协议在 `protocols/<module>/` 实现 Go 入口和测试。修改清单后运行 `make generate`，一次更新 CLI、SwiftUI、服务端校验所用的定义、静态注册表和[协议一览](docs/protocols.md)。详见[新增协议指南](docs/develop-protocol.md)。
-
-应用运行时使用编译进签名组件的定义。业务项目的 `kms.yaml` 无法注册模块、修改 TLS 策略或覆盖 Keychain 中的上游目标。
-
-## 构建与测试
-
-需要 macOS 13 或更高版本、完整 Xcode、Go 1.26 和 CPython 3.14 的 macOS Framework。当前构建针对本机架构。构建脚本默认读取 `/Library/Frameworks/Python.framework/Versions/3.14`，可用 `KMS_PYTHON_ROOT` 指向对应目录。脚本执行器随应用打包，业务程序仍使用调用方指定的解释器。开发构建使用 Apple Development 签名，多团队环境可指定 `DEVELOPMENT_TEAM` 和 `SIGN_IDENTITY`。
-
-制作 DMG 建议先运行 `brew install create-dmg uv`。检测到 `uv` 时，打包脚本会直接写入安装窗口布局，无需终端控制 Finder。打开镜像后，将左侧 MacKMS 拖到右侧 Applications 即可安装。单独运行 `make notarize` 会复用已有镜像，无需重新排版。
-
-```sh
-make generate       # 从 YAML 生成 Go、Swift 和文档
-make check-generated # 检查生成结果是否已更新，不写文件
-make build          # 自动生成后使用已有签名配置构建并验签应用和辅助进程
-make dmg-preview    # 复用 build/MacKMS.app，生成未签名的 build/MacKMS-preview-<架构>.dmg
-make dmg            # 重新构建并签名开发版 DMG，挂载验签后生成 SHA-256 校验文件
-make test           # Go 竞态检测、CLI 与协议测试、Swift 授权逻辑
-make ui-test        # 离屏渲染 SwiftUI 窗口，检查浅色与深色布局
-make worker-test    # 验证签名代理、Profile、脚本、共享端口及会话回收
-make isolation      # 随机测试条目，检查 Keychain 读写与隔离，完成后清理
-make ipc-test       # 临时加载并卸载服务，验证 CLI 与 GUI 的 XPC 身份
-```
-
-开发版镜像和校验文件位于 `build/`，文件名包含 `-dev-`。开发描述文件受设备和有效期限制。
-
-安装了 `uv` 时，`create-dmg` 生成可写镜像，打包脚本通过 `uv` 隔离加载固定版本的 `ds-store` 和 `mac-alias`，写入图标位置和背景，再压缩并验证。首次使用可能需要下载依赖。未安装 `uv` 或显式指定 `DMG_NO_FINDER=0` 时，由 Finder 自动化排版。若遇到 Apple 事件权限错误 `-1743`，安装 `uv` 后重试即可。可用 `DMG_NO_FINDER=1` 强制无 Finder 模式。
-
-### 发行签名与 Apple 公证
-
-在钥匙串中安装 [Developer ID Application](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/) 证书及对应私钥，并在 Xcode 中安装 `dev.machms.<TeamID>.kmsd` 的 Developer ID 描述文件。构建时保持钥匙串解锁，允许访问 Apple 时间戳服务。脚本从描述文件选取证书。若有多个匹配项，可设置 `DEVELOPMENT_TEAM`、`RELEASE_PROFILE`（名称或 UUID）和 `RELEASE_IDENTITY`（证书 SHA-1 指纹）。
-
-```sh
-make release                            # 构建、签名、打包和挂载验签
-make release-dmg                        # 复用已签名发行应用，只制包、签名镜像并验证，不提交公证
-make release NOTARY_PROFILE=KMS-NOTARY  # 同时提交 Apple 公证并装订票据
-make notarize                           # 单独公证已有发行镜像，默认配置名为 KMS-NOTARY
-```
-
-如果构建应用已成功，打包时才报错，可运行 `make release-dmg`。它会复用当前 `build/release/MacKMS.app`，不会编入之后的源码修改。验证通过后会替换同版本同架构的 DMG 及其校验文件。
-
-`make release` 使用上次成功构建的 `build/release/MacKMS.app` 缓存 Python 组件。每个组件都按原架构核对代码、发行证书、签名、时间戳和 Hardened Runtime。内容未变且验签通过就复用，保留 Python 库的 x86_64 和 arm64 架构。仅改动 `kms_runner.py` 时，Python 部分只需重签 `kms-python`。首次构建、换证或移走上次的发行应用后，Python 组件需要重新签名。
-
-换证后，先安装包含新证书的 `kmsd` 发行描述文件。多份描述文件并存时，可在项目根目录的 `.env.release` 中设置本机默认值，每行一个 `KEY=VALUE`，仅支持上述三个签名选项。同名描述文件请使用 UUID。该文件由 Git 忽略。命令行或环境中显式指定任一签名选项时，将整组忽略本地默认值。运行 `python3 -B -c 'from scripts.release import select_profile; print(select_profile())'` 可只读核对团队、证书指纹和描述文件 UUID。
-
-首次配置时，在本机运行 `xcrun notarytool store-credentials KMS-NOTARY`，按提示保存凭据；已有同名配置时可直接复用。其他配置名通过 `NOTARY_PROFILE` 指定。公证会将签名后的 DMG 上传至 Apple。等待中断后可运行 `make notarize`，脚本根据镜像摘要和已保存的任务 ID 恢复等待。公证通过后还会验证票据、Gatekeeper 和镜像内的应用，重新生成校验文件。
-
-发行应用位于 `build/release/MacKMS.app`。以 Apple Silicon 的 0.1.0 内测版为例，镜像为 `build/MacKMS-0.1.0-beta-arm64.dmg`，运行 `(cd build && shasum -a 256 -c MacKMS-0.1.0-beta-arm64.dmg.sha256)` 可校验镜像。对外分发前请确认最终公证和 Gatekeeper 验证均已通过。
-
-### 开发环境验证
-
-首次在其他开发环境构建且缺少匹配的描述文件时，`make provision` 允许 Xcode 联系 Apple 申请开发签名配置。该命令不带自动注册设备选项。`make ipc-test` 需要在登录用户桌面会话中执行，并且不能有同名服务正在使用。`make isolation` 需要本机已解锁。`redis-server` 存在时会额外运行无持久化、只开临时 Unix socket 的实例。
-
-自动化覆盖 Profile 注入、HTTP 路由与脚本、共享端口、本地 Redis、TLS 协议测试服务、签名与访问组、会话管理及对象存储签名检查。更多驱动与服务、Kafka 多节点故障切换、真实阿里云 OSS、首次 GUI 注册及交互式认证仍需单独验收。
 
 ## 许可证
 
