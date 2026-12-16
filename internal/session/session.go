@@ -114,6 +114,16 @@ func (m *Manager) Authorize(c net.Conn, id, secret string) bool {
 }
 
 func (m *Manager) AuthorizeGrant(c net.Conn, id, secret string) (string, bool) {
+	return m.authorize(c, id, secret, false)
+}
+
+// AuthorizeLogin requires a named login. Temporary grants use their exact ID,
+// without the empty or Redis "default" username aliases.
+func (m *Manager) AuthorizeLogin(c net.Conn, username, secret string) (string, bool) {
+	return m.authorize(c, username, secret, true)
+}
+
+func (m *Manager) authorize(c net.Conn, id, secret string, named bool) (string, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	b := m.clients[c]
@@ -126,7 +136,7 @@ func (m *Manager) AuthorizeGrant(c net.Conn, id, secret string) (string, bool) {
 	for key, g := range m.grants {
 		match := id == g.username
 		if g.username == "" {
-			match = id == "" || id == "default" || id == key
+			match = id == key || !named && (id == "" || id == "default")
 		}
 		if match && subtle.ConstantTimeCompare([]byte(g.secret), []byte(secret)) == 1 {
 			if b.grant != "" && b.grant != key {

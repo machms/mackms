@@ -52,6 +52,14 @@ struct ConnectionSettings: View {
   @ViewBuilder private var address: some View {
     let endpoint = "127.0.0.1:\(proxy.port ?? 0)"
     switch proxy.kind {
+    case "trino":
+      LabeledContent(L("本地地址", "Local Address"), value: "http://" + endpoint)
+      LabeledContent(L("固定账号", "Fixed Account"), value: "HTTP Basic")
+      LabeledContent("mkms run", value: "X-KMS-Session")
+      Text(L(
+        "Python 使用固定口令时，需 trino 0.340.0 或更高版本，并设置 allow_insecure_auth=True。",
+        "For fixed passwords in Python, use trino 0.340.0 or later with allow_insecure_auth=True."
+      )).foregroundStyle(.secondary)
     case "kafka":
       LabeledContent("Bootstrap Servers", value: endpoint)
       LabeledContent(L("安全协议", "Security Protocol"), value: "SASL_PLAINTEXT")

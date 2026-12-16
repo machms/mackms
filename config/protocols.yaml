@@ -30,6 +30,12 @@ local_templates:
     port: listen_port
     username: session_id
     password: session_secret
+  trino:
+    host: loopback_host
+    port: listen_port
+    username: session_id
+    password: session_secret
+    session_token: session_secret
   object_storage:
     endpoint: local_http_endpoint
     bucket: local_bucket
@@ -78,6 +84,38 @@ protocols:
       - ref: username
       - ref: password
       - {key: database, label: 默认数据库, label_en: Default Database, type: string}
+
+  trino:
+    name: Trino
+    module: trino
+    category: database
+    icon: server.rack
+    default_port: 18082
+    env_prefix: TRINO
+    access_modes: [session]
+    local_template: trino
+    description: 本机使用 HTTP，在「连接参数」设置固定口令或使用 mkms run。上游使用 HTTPS。
+    description_en: Use HTTP locally with a password from Connection Settings or via mkms run. The coordinator uses HTTPS.
+    fields:
+      - key: host
+        label: 上游主机
+        label_en: Upstream Host
+        type: string
+        required: true
+        target: true
+        pattern: '[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*'
+      - {ref: port, default: 8443}
+      - {key: username, label: 用户名, label_en: Username, type: string, required: true, target: true, pattern: '[^:\p{Cc}\p{Z}]+'}
+      - key: auth
+        label: 认证方式
+        label_en: Authentication
+        type: select
+        required: true
+        target: true
+        options: [PASSWORD, JWT]
+      - {key: password, label: 密码或 JWT, label_en: Password or JWT, type: password, required: true, sensitive: true}
+      - {key: catalog, label: 默认 Catalog, label_en: Default Catalog, type: string, pattern: &trinoName '[^\p{Cc}\p{Z}](?:[^\p{Cc}]*[^\p{Cc}\p{Z}])?'}
+      - {key: schema, label: 默认 Schema, label_en: Default Schema, type: string, pattern: *trinoName}
 
   aliyun-oss:
     name: 阿里云 OSS

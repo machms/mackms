@@ -159,11 +159,19 @@ import SwiftUI
       if spec.id == "http" { p.http = HTTPConfig(group: "apps") }
       try render(ConnectionSettings(proxy: p.summary, copy: { _ in }),
                  "connection-\(spec.id)", 510, 505, false)
-      if spec.supportsBucketMode {
-        try render(Editor(EditItem(original: nil, kind: spec.id)), "new-\(spec.id)", 520, 590, false)
-        p.values = Dictionary(uniqueKeysWithValues: spec.fields.filter(\.required).map { ($0.key, "fixture") })
+      if spec.id == "trino" {
+        precondition(LocalLogin(username: user, password: "a b").issue(for: spec.id) != nil)
+        precondition(LocalLogin(username: user, password: "口令").issue(for: spec.id) != nil)
+      }
+      if spec.supportsBucketMode || spec.id == "trino" {
+        let height: CGFloat = spec.id == "trino" ? 640 : 590
+        try render(Editor(EditItem(original: nil, kind: spec.id)), "new-\(spec.id)", 520, height, false)
+        p.values = Dictionary(uniqueKeysWithValues: spec.fields.filter { spec.id == "trino" || $0.required }
+          .map { ($0.key, "fixture") })
         precondition(p.summary.bucketMode == nil)
-        try render(Editor(EditItem(original: p.summary, kind: spec.id)), "edit-\(spec.id)", 520, 590, true)
+        try render(Editor(EditItem(original: p.summary, kind: spec.id)), "edit-\(spec.id)", 520, height, true)
+      }
+      if spec.supportsBucketMode {
         p.bucketMode = .original
         precondition(p.summary.bucketMode == .original)
       }
@@ -173,6 +181,6 @@ import SwiftUI
       try render(ConnectionSettings(proxy: p.summary, copy: { _ in }),
                  "connected-\(spec.id)", 510, 505, true)
     }
-    print("SwiftUI OK · \(language.rawValue) · 760 / 940 / 1280 pt, light and dark, Profile, secrets, Redis and simulation")
+    print("SwiftUI OK · \(language.rawValue) · 760 / 940 / 1280 pt, light and dark, Profile, secrets, Redis, Trino and simulation")
   }
 }

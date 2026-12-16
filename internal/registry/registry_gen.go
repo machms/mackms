@@ -9,11 +9,13 @@ import (
 	mod_mysql "github.com/machms/mackms/protocols/mysql"
 	mod_redis "github.com/machms/mackms/protocols/redis"
 	mod_s3 "github.com/machms/mackms/protocols/s3"
+	mod_trino "github.com/machms/mackms/protocols/trino"
 )
 
 var Handlers = map[string]core.StartFunc{
 	"redis":      mod_redis.Start,
 	"mysql":      mod_mysql.Start,
+	"trino":      mod_trino.Start,
 	"aliyun-oss": mod_aliyun_oss.Start,
 	"s3":         mod_s3.Start,
 	"kafka":      mod_kafka.Start,

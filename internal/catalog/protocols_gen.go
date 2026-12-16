@@ -34,6 +34,20 @@ var Protocols = map[string]Definition{
 			{Key: "database", Label: "默认数据库", LabelEN: "Default Database", Type: "string", Required: false},
 		},
 	},
+	"trino": {
+		Name: "Trino", EnvPrefix: "TRINO", DefaultPort: 18082,
+		AccessModes: []string{"session"},
+		LocalFields: []string{"host", "port", "username", "password", "session_token"},
+		Fields: []Field{
+			{Key: "host", Label: "上游主机", LabelEN: "Upstream Host", Type: "string", Required: true, Pattern: "[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*"},
+			{Key: "port", Label: "上游端口", LabelEN: "Upstream Port", Type: "port", Required: true, Default: "8443"},
+			{Key: "username", Label: "用户名", LabelEN: "Username", Type: "string", Required: true, Pattern: "[^:\\p{Cc}\\p{Z}]+"},
+			{Key: "auth", Label: "认证方式", LabelEN: "Authentication", Type: "select", Required: true, Options: []string{"PASSWORD", "JWT"}},
+			{Key: "password", Label: "密码或 JWT", LabelEN: "Password or JWT", Type: "password", Required: true},
+			{Key: "catalog", Label: "默认 Catalog", LabelEN: "Default Catalog", Type: "string", Required: false, Pattern: "[^\\p{Cc}\\p{Z}](?:[^\\p{Cc}]*[^\\p{Cc}\\p{Z}])?"},
+			{Key: "schema", Label: "默认 Schema", LabelEN: "Default Schema", Type: "string", Required: false, Pattern: "[^\\p{Cc}\\p{Z}](?:[^\\p{Cc}]*[^\\p{Cc}\\p{Z}])?"},
+		},
+	},
 	"aliyun-oss": {
 		Name: "阿里云 OSS", EnvPrefix: "OSS", DefaultPort: 19000,
 		AccessModes: []string{"session", "loopback"},

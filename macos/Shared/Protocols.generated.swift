@@ -36,6 +36,26 @@ let protocolList: [ProtocolSpec] = [
       ("password", .session_secret),
     ]),
   ProtocolSpec(
+    id: "trino", nameText: ("Trino", "Trino"), category: "database", icon: "server.rack",
+    defaultPort: 18082, envPrefix: "TRINO", accessModes: ["session"],
+    hintText: ("本机使用 HTTP，在「连接参数」设置固定口令或使用 mkms run。上游使用 HTTPS。", "Use HTTP locally with a password from Connection Settings or via mkms run. The coordinator uses HTTPS."),
+    fields: [
+      InputField(key: "host", labelText: ("上游主机", "Upstream Host"), type: .string, required: true, target: true, pattern: "[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*"),
+      InputField(key: "port", labelText: ("上游端口", "Upstream Port"), type: .port, required: true, target: true, preset: "8443"),
+      InputField(key: "username", labelText: ("用户名", "Username"), type: .string, required: true, target: true, pattern: "[^:\\p{Cc}\\p{Z}]+"),
+      InputField(key: "auth", labelText: ("认证方式", "Authentication"), type: .select, required: true, target: true, options: ["PASSWORD", "JWT"]),
+      InputField(key: "password", labelText: ("密码或 JWT", "Password or JWT"), type: .password, required: true, sensitive: true),
+      InputField(key: "catalog", labelText: ("默认 Catalog", "Default Catalog"), type: .string, required: false, pattern: "[^\\p{Cc}\\p{Z}](?:[^\\p{Cc}]*[^\\p{Cc}\\p{Z}])?"),
+      InputField(key: "schema", labelText: ("默认 Schema", "Default Schema"), type: .string, required: false, pattern: "[^\\p{Cc}\\p{Z}](?:[^\\p{Cc}]*[^\\p{Cc}\\p{Z}])?"),
+    ],
+    local: [
+      ("host", .loopback_host),
+      ("port", .listen_port),
+      ("username", .session_id),
+      ("password", .session_secret),
+      ("session_token", .session_secret),
+    ]),
+  ProtocolSpec(
     id: "aliyun-oss", nameText: ("阿里云 OSS", "Alibaba Cloud OSS"), category: "object_storage", icon: "externaldrive",
     defaultPort: 19000, envPrefix: "OSS", accessModes: ["session", "loopback"],
     hintText: ("Endpoint 填写地域域名，使用 STS 时还需填写 token 和 RFC3339 到期时间。", "Enter the regional endpoint. For STS, include the token and its RFC 3339 expiration time."),

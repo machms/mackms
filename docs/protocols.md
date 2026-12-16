@@ -7,6 +7,7 @@
 | --- | --- | --- | ---: | --- | --- |
 | redis | Redis | [redis](../protocols/redis/) | 16379 | REDIS | session、loopback |
 | mysql | MySQL | [mysql](../protocols/mysql/) | 13306 | DB | session、loopback |
+| trino | Trino | [trino](../protocols/trino/) | 18082 | TRINO | session |
 | aliyun-oss | 阿里云 OSS | [aliyun_oss](../protocols/aliyun_oss/) | 19000 | OSS | session、loopback |
 | s3 | S3 | [s3](../protocols/s3/) | 19001 | S3 | session、loopback |
 | kafka | Kafka | [kafka](../protocols/kafka/) | 19092 | KAFKA | session、loopback |
@@ -49,6 +50,28 @@
 | port | DB_PORT |
 | username | DB_USERNAME |
 | password | DB_PASSWORD |
+
+## Trino
+
+本机使用 HTTP，在「连接参数」设置固定口令或使用 mkms run。上游使用 HTTPS。
+
+| 上游字段 | 说明 | 类型 | 必填 | 修改时需重新录入完整配置 |
+| --- | --- | --- | --- | --- |
+| host | 上游主机 | string | 是 | 是 |
+| port | 上游端口（默认 8443） | port | 是 | 是 |
+| username | 用户名 | string | 是 | 是 |
+| auth | 认证方式（PASSWORD、JWT） | select | 是 | 是 |
+| password | 密码或 JWT | password | 是 | 否 |
+| catalog | 默认 Catalog | string | 否 | 否 |
+| schema | 默认 Schema | string | 否 | 否 |
+
+| 本地引用字段 | 默认环境变量 |
+| --- | --- |
+| host | TRINO_HOST |
+| port | TRINO_PORT |
+| username | TRINO_USERNAME |
+| password | TRINO_PASSWORD |
+| session_token | TRINO_SESSION_TOKEN |
 
 ## 阿里云 OSS
 

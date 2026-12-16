@@ -64,6 +64,11 @@ struct LocalLogin: Codable, Equatable {
           "本地用户名需为 1 至 32 位，以字母、数字或下划线开头，可含 . @ -",
           "Use 1–32 characters. Start with a letter, digit or underscore. You can also use . @ -")
       }
+      if kind == "trino" && !password.utf8.allSatisfy({ (33...126).contains($0) }) {
+        return L(
+          "Trino 本地口令请使用不含空格的可见 ASCII 字符",
+          "Use visible ASCII characters without spaces for the local Trino password.")
+      }
     } else {
       if !username.isEmpty { return L("该协议仅使用本地令牌", "This protocol uses a local token only.") }
       if !password.utf8.allSatisfy({ (33...126).contains($0) }) {

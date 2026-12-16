@@ -321,6 +321,38 @@ func TestYAMLSafeMappings(t *testing.T) {
 	}
 }
 
+func TestTrinoCLI(t *testing.T) {
+	var saved request
+	send := func(q request) (reply, error) { saved = q; return reply{}, nil }
+	read := func(prompt string) (string, error) {
+		key, _, _ := strings.Cut(prompt, " ")
+		return map[string]string{
+			"host": "sql.example.test", "username": "demo", "auth": "PASSWORD",
+			"password": "sample", "catalog": "hive", "schema": "sales",
+		}[key], nil
+	}
+	if err := edit("proxy", "add", []string{"analytics", "--type", "trino"}, send, read); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Kind != "trino" || saved.Port != 18082 || saved.Access != "session" ||
+		saved.Values["port"] != "8443" || saved.Values["auth"] != "PASSWORD" ||
+		saved.Values["catalog"] != "hive" || saved.Values["schema"] != "sales" {
+		t.Fatal("unexpected Trino configuration")
+	}
+	const project = "version: 1\nscripts: {sql: [python, query.py]}\nproxies: {trino: {name: analytics}}\n"
+	refs := references{}
+	if _, err := refs.script(strings.NewReader(project), "sql", "kms.yaml"); err != nil {
+		t.Fatal(err)
+	}
+	want := references{}
+	for _, field := range []string{"host", "port", "username", "password", "session_token"} {
+		want["TRINO_"+strings.ToUpper(field)] = "proxy://analytics/" + field
+	}
+	if !reflect.DeepEqual(refs, want) {
+		t.Fatal("unexpected Trino client references")
+	}
+}
+
 func TestCLIProtocolInput(t *testing.T) {
 	var prompts []string
 	var saved request

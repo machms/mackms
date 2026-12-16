@@ -41,6 +41,7 @@ for size in 16 32 128 256 512; do
         --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$iconset" -o "$app/Resources/AppIcon.icns"
+install -m 755 scripts/install-mkms.sh "$app/Resources/install-mkms.sh"
 
 # Provisioning is only requested when explicitly passed on the command line.
 xcodebuild -project macos/KMS.xcodeproj -scheme kmsd -configuration Release \

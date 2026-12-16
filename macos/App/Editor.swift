@@ -16,7 +16,7 @@ struct ConfigurationSheet: View {
   var body: some View {
     let kind = selected ?? item.kind
     if kind.isEmpty {
-      VStack(alignment: .leading, spacing: 14) {
+      VStack(alignment: .leading, spacing: 10) {
         Text(L("新增代理", "New Proxy")).font(.title2.bold())
         ForEach(protocolList) { spec in
           Button {
@@ -59,6 +59,7 @@ extension ProtocolSpec {
     case "redis":
       return L("主机、端口、ACL 用户名、密码和数据库编号", "Host, port, ACL username, password, and database number")
     case "mysql": return L("主机、端口、用户名、密码和默认数据库", "Host, port, username, password, and default database")
+    case "trino": return L("Coordinator、密码或 JWT、Catalog 和 Schema", "Coordinator, password or JWT, catalog, and schema")
     case "s3", "aliyun-oss":
       return L("Endpoint、区域、桶、访问密钥和临时凭据", "Endpoint, region, bucket, access keys, and temporary credentials")
     case "kafka": return L("Broker 列表、认证方式、用户名和密码", "Brokers, authentication, username, and password")
@@ -340,11 +341,13 @@ struct Editor: View {
             } else if conflict {
               Text(L("本地端口已被其他配置使用。", "Another proxy already uses this local port.")).foregroundStyle(.red)
             }
-            Picker(L("访问策略", "Access Policy"), selection: $access) {
-              ForEach(spec?.accessModes ?? [], id: \.self) { mode in
-                Text(mode == "session" ? L("口令认证", "Password") : L("免密", "Passwordless")).tag(mode)
-              }
-            }.pickerStyle(.segmented)
+            if let spec, spec.accessModes.count > 1 {
+              Picker(L("访问策略", "Access Policy"), selection: $access) {
+                ForEach(spec.accessModes, id: \.self) { mode in
+                  Text(mode == "session" ? L("口令认证", "Password") : L("免密", "Passwordless")).tag(mode)
+                }
+              }.pickerStyle(.segmented)
+            }
             if access == "loopback" {
               Text(
                 L(
@@ -358,7 +361,7 @@ struct Editor: View {
                   )
                 ).foregroundStyle(.orange)
               }
-            } else {
+            } else if kind != "trino" {
               Text(
                 L(
                   "在代理列表的「连接参数」中设置固定口令，也可使用 mkms run。",
@@ -384,12 +387,12 @@ struct Editor: View {
             if item.original != nil {
               Text(
                 L(
-                  "变更上游地址或账号时，请同时替换全部已配置的上游字段。保存会断开原有连接。",
-                  "If the upstream address or account changes, re-enter all upstream fields. Saving disconnects existing clients."
+                  "更改上游地址、账号或认证方式时，需重新填写所有已配置字段。保存会断开现有连接。",
+                  "Re-enter all upstream fields when changing the address, account or authentication. Saving disconnects clients."
                 )
               ).foregroundStyle(.secondary)
             }
-            if let hint = spec?.hint, !hint.isEmpty {
+            if let hint = spec?.hint, !hint.isEmpty, kind != "trino" || item.original == nil {
               Text(hint).foregroundStyle(.secondary)
             }
           }
@@ -434,7 +437,7 @@ struct Editor: View {
         Button(L("保存", "Save")) { save() }.buttonStyle(.borderedProminent).disabled(
           !complete || saving || model.busy)
       }
-    }.padding(20).frame(width: 520, height: 590)
+    }.padding(20).frame(width: 520, height: kind == "trino" ? 640 : 590)
       .sheet(isPresented: $addingField, onDismiss: finishAddingField) {
         AddFieldSheet(existing: secret.fields) { pendingField = $0 }
       }

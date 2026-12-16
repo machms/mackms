@@ -9,7 +9,7 @@ DMG_PYTHON := python3 -B
 ifeq ($(DMG_NO_FINDER),1)
 DMG_PYTHON := uv run --no-project --with ds-store==1.3.4 --with mac-alias==2.2.4 python3 -B
 endif
-.PHONY: build dmg dmg-preview release release-dmg notarize provision generate check-generated test isolation ipc-test worker-test ui-test
+.PHONY: build dmg dmg-preview release release-dmg notarize provision generate check-generated test isolation ipc-test worker-test ui-test trino-test
 
 build:
 	bash scripts/build.sh
@@ -59,6 +59,11 @@ isolation:
 
 ipc-test:
 	python3 scripts/ipc_test.py
+
+# Exercise the official Python driver without adding it to the bundled runtime.
+TRINO_CLIENT_VERSION ?= 0.340.0
+trino-test: check-generated
+	TRINO_TEST_PYTHON=python uv run --isolated --no-project --with trino==$(TRINO_CLIENT_VERSION) go test -race -count=1 ./protocols/trino
 
 worker-test: check-generated
 	swiftc -module-cache-path build/ModuleCache -parse-as-library macos/Shared/*.swift macos/Daemon/{Service,ProtocolValidation,Proxies,Vault}.swift scripts/ProtocolFixtures.swift scripts/TestVault.swift scripts/HTTPIntegrationTests.swift scripts/WorkerTests.swift -o build/worker-tests

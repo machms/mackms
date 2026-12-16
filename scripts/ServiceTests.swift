@@ -558,6 +558,20 @@ private final class PendingAuthentication: LAContext {
       }
       let local = spec.localValues(port: 12345, grant: "local-id", secret: "local-secret")
       precondition(Set(local.keys) == Set(spec.localFields))
+      if spec.id == "trino" {
+        precondition(local == [
+          "host": "127.0.0.1", "port": "12345", "username": "local-id",
+          "password": "local-secret", "session_token": "local-secret",
+        ])
+        var changeAuth = sample("trino")
+        changeAuth.version = created.version
+        changeAuth.values = ["auth": "JWT"]
+        rejected(changeAuth)
+        var passwordless = sample("trino")
+        passwordless.version = created.version
+        passwordless.access = "loopback"
+        rejected(passwordless)
+      }
       precondition(
         local.values.allSatisfy {
           [

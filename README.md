@@ -2,7 +2,7 @@
 
 原生 SwiftUI 应用和 `mkms` 命令行共用当前登录用户的后台服务 `kmsd`。可注入的密钥与仅供代理使用的连接配置分开管理。只有 `kmsd` 配有项目专属的 Data Protection Keychain 访问组。
 
-[协议一览](docs/protocols.md) · [HTTP 使用说明](docs/http-usage.md) · [许可证](LICENSE)
+[协议一览](docs/protocols.md) · [HTTP 使用说明](docs/http-usage.md) · [Trino 接入指南](docs/trino.md) · [许可证](LICENSE)
 
 支持邮箱 `help@machms.dev`
 
@@ -10,17 +10,31 @@
 
 1. 打开 DMG，将 `MacKMS.app` 拖入 `Applications`，推出镜像后从「应用程序」打开。
 2. 在应用里点「启用后台服务」。若系统要求确认，在「系统设置 → 通用 → 登录项与扩展」允许该后台项目。关闭管理窗口不会自动关掉已授权的代理。
-3. 命令行工具位于 `MacKMS.app/Contents/Helpers/mkms`。将同一份应用的工具目录加入当前终端的 `PATH`。
+3. 需要使用终端时，从菜单栏「MacKMS → 命令行工具 → 复制 mkms 安装命令」复制命令，在终端执行。安装到「应用程序」时，也可以直接运行下面的脚本。
 
 ```sh
-KMS_APP=/Applications/MacKMS.app
-export PATH="$KMS_APP/Contents/Helpers:$PATH"
+/bin/bash /Applications/MacKMS.app/Contents/Resources/install-mkms.sh
+```
+
+安装脚本为当前用户创建 `~/.local/bin/mkms`，指向包内的签名工具。无需 `sudo`，在同一位置更新应用后链接继续生效。如果脚本提示调整 `PATH`，请执行 `export PATH="$HOME/.local/bin:$PATH"`。使用 zsh 时可将这一行加入 `~/.zshrc`，让新终端也能找到命令。旧版用户可移除此前手动添加的 `MacKMS.app/Contents/Helpers` 路径。
+
+```sh
 mkms version
 mkms status
 mkms open
 ```
 
 管理界面的「密钥」用于添加密钥条目和环境配置（Profile）。「代理配置」用于保存完整的上游信息和本地访问策略。「正在运行」每两秒刷新一次，支持查看本地端口、来源、活动连接和最早到期时间，撤销单个会话或停止整个代理。保存、删除、注入、解锁和启动代理需经 macOS 本机身份验证。只在自己发起请求时批准。
+
+### 卸载 mkms
+
+移走应用前，从同一菜单选择「复制 mkms 卸载命令」并在终端执行，或运行以下命令。
+
+```sh
+/bin/bash /Applications/MacKMS.app/Contents/Resources/install-mkms.sh --uninstall
+```
+
+卸载只移除指向这份应用的链接。安装和卸载都保留同名文件、其他链接、Shell 配置、应用、后台服务和钥匙串数据。已安装的旧版缺少脚本时，可在源码根目录执行 `./scripts/install-mkms.sh` 或 `./scripts/install-mkms.sh --uninstall`，它们对应 `/Applications/MacKMS.app`。
 
 ## 语言和版本
 
@@ -72,10 +86,11 @@ mkms run -p orders-dev -- python ./xx.py
 
 ## 代理配置与会话
 
-代理监听 `127.0.0.1`，默认使用 `session`。以下五种协议可用命令行管理。新增时可省略 `--port`，使用该协议的[默认本地端口](docs/protocols.md)。表单中的 `port` 是远端端口，新建时回车可采用提示的默认值。上游强制 TLS 并校验证书，请填写证书覆盖的主机名。可选字段留空后回车。
+代理监听 `127.0.0.1`，默认使用 `session`。以下示例使用命令行管理代理。新增时可省略 `--port`，使用该协议的[默认本地端口](docs/protocols.md)。表单中的 `port` 是远端端口，新建时回车可采用提示的默认值。上游强制 TLS 并校验证书，请填写证书覆盖的主机名。可选字段留空后回车。
 
 ```sh
 mkms proxy add dev-db     --type mysql      --port 13306
+mkms proxy add dev-trino  --type trino      --port 18082
 mkms proxy add dev-cache  --type redis      --port 16379
 mkms proxy add dev-files  --type aliyun-oss --port 19000
 mkms proxy add dev-bucket --type s3         --port 19001
@@ -87,6 +102,7 @@ mkms proxy info dev-db
 | 类型 | Keychain 保存的上游信息 | 会话模式下提供给应用的字段 |
 | --- | --- | --- |
 | `mysql` | 主机、端口、用户名、密码、可选默认库（客户端未指定库时使用） | `host`、`port`、`username`、`password` |
+| `trino` | Coordinator 主机、端口、用户名、密码或 JWT，可选默认 Catalog 和 Schema | `host`、`port`、`username`、`password`、`session_token` |
 | `redis` | 主机、端口、可选 ACL 用户、密码、可选 DB | `host`、`port`、`username`、`password` |
 | `aliyun-oss` / `s3` | Endpoint、区域、桶、AK/SK，可选临时令牌和 RFC3339 到期时间 | `endpoint`、`bucket`、`session_token` |
 | `kafka` | 逗号分隔的全部 broker 地址、SASL 机制、用户名、密码 | `bootstrap_servers`、`username`、`password` |
@@ -97,7 +113,7 @@ mkms proxy info dev-db
 ### 在客户端保存固定连接参数
 
 1. 在「代理配置」保存使用「口令认证」的代理，点击这一行的「连接参数」。填入自行设定的本地凭据。请勿复用上游账号和密码。
-2. 在客户端配置一次本地地址和凭据。Redis、MySQL、Kafka 使用本地用户名和口令。Redis 需同时发送两者。HTTP、S3 和 OSS 将自设的令牌填入 `X-KMS-Session` 请求头。HTTP 共享端口还需填写 `X-KMS-App`，同组的令牌不能重复。
+2. 在客户端配置一次本地地址和凭据。Redis、MySQL、Kafka、Trino 使用本地用户名和口令。Redis 需同时发送两者。Trino 使用 HTTP Basic，见 [Python 连接示例](docs/trino.md)。HTTP、S3 和 OSS 将自设的令牌填入 `X-KMS-Session` 请求头。HTTP 共享端口还需填写 `X-KMS-App`，同组的令牌不能重复。
 3. 点击「启动代理」，选择 30 分钟、1 小时或 8 小时并授权。到期后可用相同参数再次启动，无需执行 `mkms run`。点击「停止直连」只撤销固定口令对应的授权。
 
 固定口令保存在本机 Keychain 中。保存后可以替换或清除，不能查看原值。修改连接参数会断开该代理的连接。切换为免密会清除固定口令。
@@ -127,7 +143,7 @@ mkms run \
 
 ## 免密代理和日常操作
 
-只有显式配置为 `loopback` 的条目才能免密启动。**所有能连接到该端口的本机程序都能借用该账号权限**。包括其他登录用户运行的程序。该模式适合可信开发机上无法传递临时口令的客户端。
+HTTP 和 Trino 始终需要认证。其他代理需显式配置为 `loopback` 才能免密启动。**所有能连接到该端口的本机程序都能借用该账号权限**。包括其他登录用户运行的程序。该模式适合可信开发机上无法传递临时口令的客户端。
 
 ```sh
 # 只改本地策略，无需重新输入远端凭据
@@ -153,6 +169,7 @@ mkms proxy update dev-cache --access session
 | 协议 | 本地接法和范围 |
 | --- | --- |
 | MySQL | TCP，支持本地 `mysql_native_password` 的驱动。免密使用 `kms` 和空密码。支持常用查询、事务和预处理协议，拒绝换用户、复制指令及 `LOCAL INFILE`。未覆盖所有 JDBC 和连接池组合。 |
+| [Trino](docs/trino.md) | 本地 HTTP，默认 `127.0.0.1:18082`，固定账号或临时会话。上游 HTTPS，支持密码或 JWT。使用 Direct 协议提交 SQL、分页、心跳和取消。分页地址绑定当前授权，暂不支持 Spooling。 |
 | Redis | RESP2/3，首条 `AUTH` 或 `HELLO … AUTH`。免密可直接发命令。支持单节点和单一稳定入口，不支持原生 Cluster、Sentinel、重新认证或 `RESET`。 |
 | 阿里云 OSS | 录入地域域名，例如 `oss-cn-hangzhou.aliyuncs.com`，区域填 `cn-hangzhou`。上游使用真实桶域名与 OSS V4。 |
 | S3 兼容服务 | 上游需支持 HTTPS、path-style 和 SigV4，可使用自定义端口。未逐家验证云厂商兼容性。 |
