@@ -1,5 +1,7 @@
 # MacKMS for macOS
 
+**[图文使用指南](docs/user-guide.md)** · [下载 MacKMS](https://github.com/machms/mackms/releases)
+
 原生 SwiftUI 应用和 `mkms` 命令行共用当前登录用户的后台服务 `kmsd`。可注入的密钥与仅供代理使用的连接配置分开管理。只有 `kmsd` 配有项目专属的 Data Protection Keychain 访问组。
 
 [协议一览](docs/protocols.md) · [HTTP 使用说明](docs/http-usage.md) · [Trino 接入指南](docs/trino.md) · [许可证](LICENSE)
