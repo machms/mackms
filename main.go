@@ -17,7 +17,7 @@ import (
 	"github.com/machms/mackms/internal/locale"
 )
 
-var buildVersion = "0.1.6-beta-dev"
+var buildVersion = "0.1.7-beta-dev"
 
 const help = `mkms · MacKMS 本地凭据管理
 
@@ -35,6 +35,7 @@ const help = `mkms · MacKMS 本地凭据管理
   mkms proxy restart 别名 [--ttl 30m | --until-shutdown]
   mkms proxy status | stop 别名 | stop --all
   mkms session list | revoke 会话ID
+  mkms mcp                                     通过 stdio 离线编写和测试拦截脚本
   mkms status | lock | unlock | open | version
 
 新建 S3 和阿里云 OSS 代理默认使用上游桶名（original）。--bucket-mode alias 将本地桶名替换为 files（实验性）。
@@ -58,6 +59,7 @@ const helpEnglish = `mkms · MacKMS local credential manager
   mkms proxy restart ALIAS [--ttl 30m | --until-shutdown]
   mkms proxy status | stop ALIAS | stop --all
   mkms session list | revoke SESSION_ID
+  mkms mcp                                     Author and test interceptors offline over stdio
   mkms status | lock | unlock | open | version
 
 New S3 and Alibaba Cloud OSS proxies use the upstream bucket name (original) by default.
@@ -127,6 +129,8 @@ func cli(args []string, send client) error {
 	usage := errors.New(locale.Text("命令或参数无效，请查看 mkms help", "Invalid command or arguments. See mkms help"))
 	if len(args) == 1 {
 		switch args[0] {
+		case "mcp":
+			return serveScripts()
 		case "version":
 			fmt.Println("mkms", buildVersion)
 			return nil

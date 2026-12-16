@@ -191,6 +191,12 @@ mkms proxy update dev-cache --access session
 
 在 Trino 的「连接参数 → SQL 拦截」可创建只读和库表白名单示例，或从 `~/Library/Application Support/MacKMS/Interceptors/trino/` 选择自己的 Python 脚本。开启后解析失败或脚本未明确允许的语句不会送往上游。详见[调试与脚本配置](docs/trino.md#调试日志)。
 
+### 用 Agent 编写 Trino 拦截脚本
+
+打开「MacKMS → 设置…」，复制 MCP 配置到支持 stdio 的 Agent。也可指定应用内的 `mkms` 为命令，参数填 `mcp`。Agent 可读取内置示例、解析模拟 SQL、在本机沙箱测试脚本并另存新草稿，无需连接数据库或启用后台服务。
+
+可以直接告诉 Agent「只允许查询 hive.reports，禁止访问其中的 employee_salary。请测试跨库 JOIN、子查询和写操作，并将通过测试的脚本另存为 reports_reader.py」。在「连接参数 → SQL 拦截」选择草稿，点击「查看脚本」核对，保存后重启代理。详见[接入配置和测试示例](docs/trino.md#用-mcp-编写和测试脚本)。
+
 ## 协议接入范围
 
 代理默认保留业务名称和数据，处理认证、连接地址及必要的协议校验。Kafka 仍将 Broker 地址映射到本机，HTTP 路径改写和脚本按已配置的规则运行。

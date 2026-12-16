@@ -67,6 +67,16 @@ done
 # The Trino grammar carries the Apache 2.0 license.
 install -m 644 "$(go list -m -f '{{.Dir}}' github.com/aws/aws-sdk-go-v2)/LICENSE.txt" "$notices/Apache-2.0.txt"
 
+# The stdio server is compiled into mkms. Keep its dependency notices in
+# the application alongside those for the worker's parser.
+notices="$app/Resources/MCP-Licenses"
+mkdir -p "$notices"
+for module in github.com/modelcontextprotocol/go-sdk github.com/google/jsonschema-go \
+    github.com/segmentio/{asm,encoding} github.com/yosida95/uritemplate/v3 \
+    golang.org/x/{oauth2,sync,sys,time}; do
+    install -m 644 "$(go list -m -f '{{.Dir}}' "$module")/LICENSE" "$notices/${module//\//-}.txt"
+done
+
 bash scripts/build-python.sh "$app" "$identity" "$team" "$timestamp"
 
 cat > "$app/Info.plist" <<PLIST

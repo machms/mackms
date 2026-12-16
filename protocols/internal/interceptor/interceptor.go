@@ -19,10 +19,12 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/machms/mackms/internal/scriptlab"
 )
 
 const (
-	maxSource = 64 << 10
+	maxSource = scriptlab.MaxSource
 	maxFrame  = 4 << 20
 )
 
@@ -36,8 +38,9 @@ var (
 
 // Plugin is an immutable snapshot, shared by concurrent requests in one worker.
 type Plugin struct {
-	helper string
-	source string
+	helper  string
+	source  string
+	preview bool
 }
 
 // SHA256 identifies the exact source bytes checked at startup.
@@ -53,11 +56,15 @@ func Load(kind, filename string) (*Plugin, error) {
 	if err != nil {
 		return nil, errLoad
 	}
+	return load(account.HomeDir, kind, filename, helperPath())
+}
+
+func helperPath() string {
 	exe, err := os.Executable()
-	if err != nil {
-		return nil, errLoad
+	if err != nil || !filepath.IsAbs(exe) {
+		return ""
 	}
-	return load(account.HomeDir, kind, filename, filepath.Join(filepath.Dir(exe), "kms-python"))
+	return filepath.Join(filepath.Dir(exe), "kms-python")
 }
 
 func load(home, kind, filename, helper string) (*Plugin, error) {
@@ -88,11 +95,30 @@ func load(home, kind, filename, helper string) (*Plugin, error) {
 		return nil, errLoad
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxSource+1))
-	if err != nil || len(data) == 0 || len(data) > maxSource || int64(len(data)) != info.Size() || !utf8.Valid(data) {
+	if err != nil || int64(len(data)) != info.Size() {
 		return nil, errLoad
 	}
-	p := &Plugin{helper: helper, source: string(data)}
-	if ok, err := p.invoke(context.Background(), nil, true); err != nil || !ok {
+	p, err := compile(context.Background(), string(data), helper, false)
+	if err != nil {
+		return nil, errLoad
+	}
+	return p, nil
+}
+
+// CompilePreview checks a draft in memory. Neither the source nor the helper
+// path is loaded from a user-selected file in this mode.
+func CompilePreview(ctx context.Context, source string) (*Plugin, error) {
+	return compile(ctx, source, helperPath(), true)
+}
+
+func compile(ctx context.Context, source, helper string, preview bool) (*Plugin, error) {
+	if len(source) == 0 || len(source) > maxSource || !utf8.ValidString(source) || !filepath.IsAbs(helper) {
+		return nil, errLoad
+	}
+	p := &Plugin{helper: helper, source: source, preview: preview}
+	if ok, err := p.invoke(ctx, nil, true); err != nil {
+		return nil, err
+	} else if !ok {
 		return nil, errLoad
 	}
 	return p, nil
@@ -152,11 +178,15 @@ func (p *Plugin) invoke(ctx context.Context, input any, check bool) (bool, error
 	}
 	_, err = frame.WriteTo(inputPipe)
 	inputPipe.Close()
-	// Only a single framed JSON boolean followed by EOF is valid. This also
-	// bounds untrusted output without decoding arbitrary errors or RPCs.
-	reply, readErr := io.ReadAll(io.LimitReader(output, 10))
+	// Live traffic accepts exactly one framed boolean followed by EOF. Only
+	// offline previews can inspect the runner's bounded failure frame.
+	limit := 10
+	if p.preview {
+		limit = 128
+	}
+	reply, readErr := io.ReadAll(io.LimitReader(output, int64(limit)))
 	output.Close()
-	if err != nil || readErr != nil || len(reply) >= 10 {
+	if err != nil || readErr != nil || len(reply) >= limit {
 		cancel()
 	}
 	if cmd.Wait() != nil || ctx.Err() != nil {
@@ -168,6 +198,27 @@ func (p *Plugin) invoke(ctx context.Context, input any, check bool) (bool, error
 	case "\x00\x00\x00\x05false":
 		return false, nil
 	default:
+		if p.preview {
+			return false, previewFailure(reply)
+		}
 		return false, errRun
 	}
+}
+
+// PreviewError exposes only a line number, never traceback text or script output.
+type PreviewError struct{ Line int }
+
+func (*PreviewError) Error() string { return "interceptor script failed" }
+
+func previewFailure(reply []byte) error {
+	var failure struct {
+		Run, Op string
+		Line    int
+	}
+	if len(reply) < 4 || int(binary.BigEndian.Uint32(reply)) != len(reply)-4 ||
+		json.Unmarshal(reply[4:], &failure) != nil || failure.Run != "intercept" || failure.Op != "failed" ||
+		failure.Line < 0 || failure.Line > maxSource {
+		return errRun
+	}
+	return &PreviewError{Line: failure.Line}
 }

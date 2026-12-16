@@ -39,7 +39,7 @@ func TestCLILanguages(t *testing.T) {
 		if err != nil {
 			t.Fatalf("subprocess %v: %s", err, out)
 		}
-		for _, part := range append(tc.want, "mkms run -p orders-dev -- python ./xx.py", "--bucket-mode", "kms://", "proxy://", "help@machms.dev") {
+		for _, part := range append(tc.want, "mkms run -p orders-dev -- python ./xx.py", "mkms mcp", "--bucket-mode", "kms://", "proxy://", "help@machms.dev") {
 			if !strings.Contains(string(out), part) {
 				t.Errorf("%s missing %q: %s", tc.language, part, out)
 			}

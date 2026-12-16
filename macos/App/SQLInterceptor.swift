@@ -14,6 +14,17 @@ struct SQLInterceptor: Equatable {
   }
 
   static func read(_ file: String, in folder: URL = directory) throws -> Self {
+    try snapshot(file, in: folder).selection
+  }
+
+  // Review and select the exact same bytes, even if a draft is replaced while the sheet is open.
+  struct Snapshot: Identifiable {
+    let selection: SQLInterceptor
+    let source: String
+    var id: String { selection.digest }
+  }
+
+  static func snapshot(_ file: String, in folder: URL = directory) throws -> Snapshot {
     let invalid = Failure(L(
       "请检查脚本路径和权限。脚本必须是 64 KiB 以内的 UTF-8 普通文件。",
       "Check the path and permissions. Use a regular UTF-8 file up to 64 KiB."))
@@ -26,8 +37,9 @@ struct SQLInterceptor: Equatable {
     guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
           info.st_nlink == 1, info.st_mode & 0o022 == 0, (1...65536).contains(info.st_size),
           let bytes = try? handle.read(upToCount: 65537), bytes.count == info.st_size,
-          String(data: bytes, encoding: .utf8) != nil else { throw invalid }
-    return Self(file: file, digest: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
+          let source = String(data: bytes, encoding: .utf8) else { throw invalid }
+    let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    return Snapshot(selection: Self(file: file, digest: digest), source: source)
   }
 
   static func createDirectory() throws {
@@ -62,6 +74,8 @@ struct SQLInterceptorPicker: View {
   @State private var files: [String] = []
   @State private var changed = false
   @State private var issue: String?
+  @State private var showMCP = false
+  @State private var review: SQLInterceptor.Snapshot?
 
   private func update(_ action: () throws -> Void) {
     issue = nil
@@ -109,33 +123,74 @@ struct SQLInterceptorPicker: View {
           Button(L("只读查询", "Read Only")) { example("read_only.py") }
           Button(L("库表白名单", "Schema and Table Allowlist")) { example("allowlist.py") }
         }.fixedSize()
-        Button(L("打开脚本目录", "Open Scripts Folder")) {
+        Button(L("打开脚本目录", "Open Folder")) {
           update {
             try SQLInterceptor.createDirectory()
             NSWorkspace.shared.open(SQLInterceptor.directory)
           }
         }
+        Button("MCP…") { showMCP = true }
+          .help(L("用 Agent 编写和测试脚本", "Write and test scripts with your agent"))
         Spacer()
         Button(L("刷新", "Refresh"), action: refresh)
       }
       if let issue {
         Text(issue).foregroundStyle(.red)
       } else if let selected {
-        if changed {
-          HStack {
+        HStack {
+          if changed {
             Text(L("脚本已修改，请核对后重新载入。", "Script changed. Review it before reloading."))
               .foregroundStyle(.orange)
-            Spacer()
-            Button(L("载入修改", "Reload Changes")) { choose(selected.file) }
+          } else {
+            Text(L("脚本可读取 SQL。解析或执行失败时拒绝请求。",
+                   "The script can read SQL. Parsing or script failures block the request."))
+              .foregroundStyle(.secondary)
           }
-        } else {
-          Text(L("脚本可读取 SQL。解析或执行失败时拒绝请求。",
-                 "The script can read SQL. Parsing or script failures block the request."))
-            .foregroundStyle(.secondary)
+          Spacer()
+          Button(changed ? L("载入修改…", "Reload Changes…") : L("查看脚本", "View Script")) {
+            update { review = try SQLInterceptor.snapshot(selected.file) }
+          }
+          .fixedSize()
         }
       }
     }
     .onAppear(perform: refresh)
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
+    .sheet(isPresented: $showMCP) { MCPIntegration(asSheet: true) }
+    .sheet(item: $review, onDismiss: refresh) { snapshot in
+      SQLInterceptorReview(snapshot: snapshot, selected: $selected)
+    }
+  }
+}
+
+struct SQLInterceptorReview: View {
+  let snapshot: SQLInterceptor.Snapshot
+  @Binding var selected: SQLInterceptor?
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text(verbatim: snapshot.selection.file).font(.title2.bold())
+      ScrollView {
+        Text(verbatim: snapshot.source)
+          .font(.system(.body, design: .monospaced)).textSelection(.enabled)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+      .padding(12).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+      Text(verbatim: "SHA-256  " + snapshot.selection.digest)
+        .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
+      HStack {
+        Spacer()
+        if snapshot.selection != selected {
+          Button(L("取消", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
+          Button(L("载入修改", "Reload Changes")) {
+            selected = snapshot.selection
+            dismiss()
+          }.keyboardShortcut(.defaultAction)
+        } else {
+          Button(L("完成", "Done")) { dismiss() }.keyboardShortcut(.cancelAction)
+        }
+      }
+    }.padding(20).frame(width: 600, height: 420)
   }
 }

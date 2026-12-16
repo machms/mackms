@@ -192,6 +192,45 @@ func TestBusy(t *testing.T) {
 	}
 }
 
+func TestInMemoryPreview(t *testing.T) {
+	helper := python(t)
+	for _, source := range []string{"", "\xff", policy + strings.Repeat(" ", maxSource)} {
+		if plugin, err := compile(t.Context(), source, helper, true); plugin != nil || err == nil {
+			t.Error("invalid in-memory source compiled")
+		}
+	}
+	checkFailure := func(err error, line int) {
+		t.Helper()
+		e, ok := err.(*PreviewError)
+		if !ok || e.Line != line || strings.Contains(err.Error(), "private") {
+			t.Fatalf("expected only a diagnostic at line %d, got %#v", line, err)
+		}
+	}
+	_, err := compile(t.Context(), "def intercept(ctx):\n    return (", helper, true)
+	checkFailure(err, 2)
+	_, err = compile(t.Context(), "def wrong(ctx): return True", helper, true)
+	checkFailure(err, 0)
+	const src = `def intercept(ctx):
+    if ctx["operation"] == "delete":
+        raise ValueError("private")
+    return ctx["operation"] == "select"`
+	plugin, err := compile(t.Context(), src, helper, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{"select", "update", "delete", "select"} {
+		allow, err := plugin.Allow(t.Context(), map[string]string{"operation": op})
+		if op == "delete" {
+			checkFailure(err, 3)
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if allow != (op == "select") {
+			t.Errorf("unexpected permission for %s", op)
+		}
+	}
+}
+
 func TestShippedPolicies(t *testing.T) {
 	home, path := fixture(t)
 	helper := python(t)

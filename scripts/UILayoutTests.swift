@@ -91,13 +91,16 @@ import SwiftUI
     try src.write(to: script)
     var p = Profile(name: "fixture", kind: "trino", values: [:], port: 18082, access: "session")
     var settings = ConnectionDraft(p.summary)
+    let snapshot = try SQLInterceptor.snapshot("policy.py", in: dir)
     let choice = try SQLInterceptor.read("policy.py", in: dir)
-    settings.interceptor = choice
+    precondition(snapshot.selection == choice)
+    settings.interceptor = snapshot.selection
     let selected = try settings.request(profiles: [], scripts: dir)
     precondition(selected.interceptor == "policy.py" && selected.interceptorSHA256?.count == 64)
     p.interceptor = selected.interceptor
     p.interceptorSHA256 = selected.interceptorSHA256
     try Data("def intercept(ctx): return True".utf8).write(to: script)
+    precondition(Data(snapshot.source.utf8) == src)
     precondition((try? settings.request(profiles: [], scripts: dir)) == nil)
     settings = ConnectionDraft(p.summary)
     settings.port = "19000"
@@ -111,11 +114,24 @@ import SwiftUI
     precondition(disabled.interceptor == "" && disabled.interceptorSHA256 == nil)
     try fm.createSymbolicLink(at: dir.appendingPathComponent("link.py"), withDestinationURL: script)
     for name in ["link.py", "../policy.py", "policy", "a/b.py", "a.py\n"] {
-      precondition((try? SQLInterceptor.read(name, in: dir)) == nil)
+      precondition((try? SQLInterceptor.snapshot(name, in: dir)) == nil)
     }
   }
 
+  private static func checkMCP() throws {
+    let bundle = URL(fileURLWithPath: "/Applications/开发 \"Local\"/Agent's MacKMS.app")
+    let view = MCPIntegration(bundle: bundle)
+    precondition(view.command == bundle.path + "/Contents/Helpers/mkms")
+    guard let configuration = view.configuration,
+      let json = try JSONSerialization.jsonObject(with: Data(configuration.utf8)) as? [String: [String: [String: Any]]],
+      let servers = json["mcpServers"], let server = servers["mackms"]
+    else { preconditionFailure("Invalid MCP configuration") }
+    precondition(json.count == 1 && servers.count == 1 && server.count == 2)
+    precondition(server["command"] as? String == view.command && server["args"] as? [String] == ["mcp"])
+  }
+
   private static func check(_ language: AppLanguage) throws {
+    try checkMCP()
     let profiles = [
       Profile(name: "dev/billing", kind: "env", values: ["token": "fixture"]).summary,
       Profile(name: "dev/maps", kind: "env", values: ["api_key": "fixture"]).summary,
@@ -261,6 +277,14 @@ import SwiftUI
       connections: 1, source: "test", started: 1, expires: 2, sessions: [], debugMode: .detail)
     manager.running = [live]
     try render(DebugLogSheet(proxy: live), "debug-log", 720, 460, false)
+    let bundle = URL(fileURLWithPath: "/Applications/MacKMS.app")
+    try render(MCPIntegration(bundle: bundle), "mcp-settings", 580, 420, false)
+    try render(MCPIntegration(bundle: bundle, asSheet: true), "mcp-sheet", 580, 420, true)
+    let script = try SQLInterceptor.snapshot("read_only.py", in: URL(fileURLWithPath: "macos/Resources/Interceptors"))
+    try render(SQLInterceptorReview(snapshot: script, selected: .constant(script.selection)),
+               "interceptor-review", 600, 420, false)
+    try render(SQLInterceptorReview(snapshot: script, selected: .constant(.init(file: "read_only.py", digest: ""))),
+               "interceptor-reload", 600, 420, true)
     manager.running = []
     for kind in ["redis", "http"] {
       proxy = Profile(name: "example", kind: kind, values: [:], port: 18082,

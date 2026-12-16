@@ -9,7 +9,7 @@ DMG_PYTHON := python3 -B
 ifeq ($(DMG_NO_FINDER),1)
 DMG_PYTHON := uv run --no-project --with ds-store==1.3.4 --with mac-alias==2.2.4 python3 -B
 endif
-.PHONY: build bump-patch dmg dmg-preview release release-dmg notarize provision generate check-generated test isolation ipc-test worker-test ui-test trino-test
+.PHONY: build bump-patch dmg dmg-preview release release-dmg notarize provision generate check-generated test isolation ipc-test worker-test ui-test trino-test mcp-test
 
 build:
 	bash scripts/build.sh
@@ -72,6 +72,10 @@ worker-test: check-generated
 	swiftc -module-cache-path build/ModuleCache -parse-as-library macos/Shared/*.swift macos/Daemon/{Service,ProtocolValidation,Proxies,Vault}.swift scripts/ProtocolFixtures.swift scripts/TestVault.swift scripts/HTTPIntegrationTests.swift scripts/WorkerTests.swift -o build/worker-tests
 	python3 scripts/worker_test.py
 	python3 scripts/preview_test.py
+
+mcp-test: check-generated
+	go test -race -count=1 -run '^TestMCP' .
+	python3 -B scripts/mcp_test.py
 
 ui-test:
 	mkdir -p build

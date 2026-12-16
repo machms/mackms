@@ -51,6 +51,7 @@ import SwiftUI
           Text(verbatim: Self.supportEmail)
         }
       }
+    Settings { MCPIntegration() }
   }
 }
 

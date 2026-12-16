@@ -15,11 +15,17 @@ import (
 const failure = ^uint32(0)
 
 func main() {
-	if len(os.Args) == 2 && os.Args[1] == "--preview" {
-		http_proxy.Preview(os.Stdin, os.Stdout)
-		return
+	switch len(os.Args) {
+	case 1:
+		run(os.Stdin, os.Stdout)
+	case 2:
+		switch os.Args[1] {
+		case "--preview":
+			http_proxy.Preview(os.Stdin, os.Stdout)
+		case "--preview-interceptor":
+			previewInterceptor(os.Stdin, os.Stdout)
+		}
 	}
-	run(os.Stdin, os.Stdout)
 }
 
 func run(in io.Reader, out io.Writer) {

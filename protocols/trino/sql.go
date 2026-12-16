@@ -8,6 +8,7 @@ import (
 
 	"github.com/antlr4-go/antlr/v4"
 	parser "github.com/bytebase/parser/trino"
+	"github.com/machms/mackms/internal/scriptlab"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
 )
@@ -25,7 +26,7 @@ type statementInfo struct {
 	Schemas   []string `json:"schemas"`
 }
 
-const maxSQL = 256 << 10
+const maxSQL = scriptlab.TrinoMaxSQL
 
 type syntaxErrors struct {
 	*antlr.DefaultErrorListener

@@ -107,6 +107,55 @@ mkms run \
 
 [只读示例](../macos/Resources/Interceptors/read_only.py)允许受支持的查询。用[白名单示例](../macos/Resources/Interceptors/allowlist.py)时，把 `READ_SCHEMAS` 和 `READ_TABLES` 换成自己的库表全名。默认只允许读取 `hive.reports` 下的表和 `hive.sales.orders`。只有明确填写 `UPDATE_TABLES` 才允许更新指定表。只读查询可以不引用任何表，比如 `SELECT 1`。
 
+### 用 MCP 编写和测试脚本
+
+1. 打开「MacKMS → 设置…」或「连接参数 → SQL 拦截 → MCP…」，复制配置。使用支持本机 stdio 的 Agent，将 `mackms` 条目合并到已有的 MCP 设置中。需要分开填写时，命令使用「复制 mkms 路径」得到的绝对路径，参数只填 `mcp`。移动应用后需重新复制路径。
+2. 让 Agent 使用模拟 SQL 编写和测试规则。Agent 会自行启动 `mkms mcp`，无需手动启动进程、配置模型密钥或运行 Trino 代理。
+3. Agent 另存后，在「连接参数 → SQL 拦截」点「刷新」，选择新脚本并通过「查看脚本」核对源码和 SHA-256。保存并重新启动代理后才会使用新规则。
+
+安装在「应用程序」时，支持 `mcpServers` 的客户端可使用以下配置。
+
+```json
+{
+  "mcpServers": {
+    "mackms": {
+      "command": "/Applications/MacKMS.app/Contents/Helpers/mkms",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+可以将下面这段话交给 Agent。
+
+> 用 MacKMS 的 Trino 工具生成 reports_reader.py。允许 SELECT 1 和读取 hive.reports，禁止其中的 employee_salary，拒绝其他库和所有写操作。用模拟 SQL 覆盖正常查询、跨库 JOIN、子查询、CTE、UPDATE、DELETE 和 DROP。列出预期和实际结果，修正失败项后另存草稿。
+
+| 工具 | 输入与结果 |
+| --- | --- |
+| `list_protocols` | 无参数。当前仅返回 `trino` |
+| `get_script_spec` | 传 `protocol: "trino"`，读取入口、上下文和限制 |
+| `get_script_examples` | 传 `protocol: "trino"`，读取应用自带的只读和白名单模板 |
+| `analyze_request` | 传 `protocol`、`sql`，可附 `catalog` 和 `schema`。查看脚本实际收到的上下文，无法解析时返回 `unsupported` |
+| `test_script` | 传 `protocol`、`source` 和 `cases`。每条样例都要写明 `expect`。全部符合预期时返回脚本的 `sha256` |
+| `save_script` | 传 `protocol`、新文件名 `filename` 和最近通过测试的 `sha256`。仅保存当前连接测试过的那份源码，不接受路径或替换源码 |
+
+以下是 `test_script` 的最小只读示例，允许查询任意表。需要限制库表时，请按上面的提示生成更严格的脚本。
+
+```json
+{
+  "protocol": "trino",
+  "source": "def intercept(ctx):\n    return ctx['operation'] == 'select'",
+  "cases": [
+    {"sql": "SELECT * FROM orders", "catalog": "hive", "schema": "reports", "expect": "allow"},
+    {"sql": "DELETE FROM hive.reports.orders", "expect": "deny"}
+  ]
+}
+```
+
+每批支持 1–16 条样例，编码后的批次最多 2 MiB。这里的 Catalog 和 Schema 由样例提供，未填写时为空。每条样例的预期只能是 `allow` 或 `deny`。无法解析的 `unsupported` 和执行失败的 `error` 均算测试失败。语法或执行异常会在可用时给出错误行号。通过测试仅表示所给样例符合预期。
+
+每次测试会替换本次连接中保留的脚本。成功保存一次或断开连接后，再保存要重新测试。同名文件不会被覆盖，可以换名重试。MCP 无权读取用户脚本、代理配置、密钥或调试日志，也不能启用规则。模拟过程在本机执行，Agent 仍可能将对话和工具结果发给模型提供商，请只使用虚构数据。
+
 ### 自定义规则
 
 脚本提供 `def intercept(ctx)`。只有返回布尔值 `True` 才会转发原始 SQL。以下规则对每张表分别检查，任意一张不符合都会被拒绝。
