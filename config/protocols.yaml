@@ -1,0 +1,164 @@
+# 仅在构建时读取。这里声明字段及规则，真实上游值只存放在 Keychain。
+version: 1
+defaults:
+  access: session
+  access_modes: [session, loopback]
+  max_connections: 128
+  handshake_timeout: 15s
+
+fields:
+  host: {label: 上游主机, label_en: Upstream Host, type: string, required: true, target: true}
+  port: {label: 上游端口, label_en: Upstream Port, type: port, required: true, target: true}
+  username: {label: 用户名, label_en: Username, type: string, required: true, target: true}
+  password: {label: 密码, label_en: Password, type: password, required: true, sensitive: true}
+  region: {label: 区域, label_en: Region, type: string, required: true, target: true, pattern: '[a-z0-9-]+'}
+  bucket: {label: 桶名, label_en: Bucket Name, type: string, required: true, target: true, pattern: '[a-z0-9][a-z0-9-]{1,61}[a-z0-9]'}
+  ak: {label: AccessKey ID, type: string, required: true, sensitive: true, target: true}
+  sk: {label: AccessKey Secret, type: password, required: true, sensitive: true}
+  token: {label: STS 令牌, label_en: STS Token, type: password, sensitive: true}
+  expires:
+    label: 令牌到期时间
+    label_en: Token Expiration
+    type: expiry
+    required_with: token
+    pattern: '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})'
+
+# 右侧只允许固定的本地值来源。local_bucket 返回绑定的桶名，实验性别名模式返回 files。
+local_templates:
+  database:
+    host: loopback_host
+    port: listen_port
+    username: session_id
+    password: session_secret
+  object_storage:
+    endpoint: local_http_endpoint
+    bucket: local_bucket
+    session_token: session_secret
+  http:
+    base_url: local_http_endpoint
+    app_id: application_id
+    session_token: session_secret
+  kafka:
+    bootstrap_servers: local_address
+    username: session_id
+    password: session_secret
+
+# 保留声明顺序，首个协议是新增代理时的默认选项。
+protocols:
+  redis:
+    name: Redis
+    module: redis
+    category: cache
+    icon: memorychip
+    default_port: 16379
+    env_prefix: REDIS
+    local_template: database
+    description: 使用 TLS 连接缓存。主机名应与证书一致。
+    description_en: Connect to Redis over TLS. The host name must match the certificate.
+    fields:
+      - ref: host
+      - {ref: port, default: 6379}
+      - {key: username, label: ACL 用户名, label_en: ACL Username, type: string, target: true, required: false}
+      - ref: password
+      - {key: db, label: 数据库编号, label_en: Database Index, type: integer, min: 0}
+
+  mysql:
+    name: MySQL
+    module: mysql
+    category: database
+    icon: cylinder
+    default_port: 13306
+    env_prefix: DB
+    local_template: database
+    description: 上游使用 TLS。host 填证书对应的主机名，port 填远程端口。
+    description_en: Use the host name on the TLS certificate and the remote port.
+    fields:
+      - ref: host
+      - {ref: port, default: 3306}
+      - ref: username
+      - ref: password
+      - {key: database, label: 默认数据库, label_en: Default Database, type: string}
+
+  aliyun-oss:
+    name: 阿里云 OSS
+    name_en: Alibaba Cloud OSS
+    module: aliyun_oss
+    category: object_storage
+    icon: externaldrive
+    default_port: 19000
+    env_prefix: OSS
+    local_template: object_storage
+    description: Endpoint 填写地域域名，使用 STS 时还需填写 token 和 RFC3339 到期时间。
+    description_en: Enter the regional endpoint. For STS, include the token and its RFC 3339 expiration time.
+    fields:
+      - key: endpoint
+        label: Endpoint
+        type: endpoint
+        required: true
+        target: true
+        pattern: '(?:https://)?oss-[a-z0-9-]+\.aliyuncs\.com/?'
+      - ref: region
+      - ref: bucket
+      - ref: ak
+      - ref: sk
+      - ref: token
+      - ref: expires
+
+  s3:
+    name: S3
+    module: s3
+    category: object_storage
+    icon: externaldrive
+    default_port: 19001
+    env_prefix: S3
+    local_template: object_storage
+    description: 填写支持路径风格寻址的 HTTPS 服务域名，可附端口。使用临时凭据时填写 RFC3339 过期时间。
+    description_en: Enter an HTTPS host that supports path-style addressing, optionally with a port. Include an RFC 3339 expiration time for temporary credentials.
+    fields:
+      - key: endpoint
+        label: Endpoint
+        type: endpoint
+        required: true
+        target: true
+        pattern: '(?:https://)?[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*(?::[0-9]{1,5})?/?'
+      - ref: region
+      - ref: bucket
+      - ref: ak
+      - ref: sk
+      - ref: token
+      - ref: expires
+
+  kafka:
+    name: Kafka
+    module: kafka
+    category: message_queue
+    icon: network
+    default_port: 19092
+    env_prefix: KAFKA
+    local_template: kafka
+    description: brokers 填写所有允许的节点，格式为 host:port，多个以英文逗号分隔。
+    description_en: List all allowed brokers as comma-separated host:port pairs.
+    fields:
+      - {key: brokers, label: Broker 地址列表, label_en: Broker Addresses, type: host_list, required: true, target: true, max_items: 32}
+      - key: mechanism
+        label: SASL 认证机制
+        label_en: SASL Mechanism
+        type: select
+        required: true
+        target: true
+        options: [PLAIN, SCRAM-SHA-256, SCRAM-SHA-512]
+      - ref: username
+      - ref: password
+
+  http:
+    name: HTTP / HTTPS
+    module: http_proxy
+    category: web
+    icon: globe
+    default_port: 18081
+    env_prefix: HTTP
+    access_modes: [session]
+    local_template: http
+    description: 在 MacKMS.app 配置固定输出 Host、Path 改写、变量和 Python 脚本。共享端口需携带 X-KMS-App。
+    description_en: Configure output hosts, path rewrites, variables and Python scripts in MacKMS.app. Shared ports require X-KMS-App.
+    fields: []

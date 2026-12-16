@@ -1,0 +1,71 @@
+export MACOSX_DEPLOYMENT_TARGET := 13.0
+export GOCACHE := $(CURDIR)/build/go-cache
+SIGN_IDENTITY ?= Apple Development
+# Prefer writing the Finder layout directly. Export the same choice to the
+# packager so create-dmg never requests Automation permission in this mode.
+DMG_NO_FINDER ?= $(if $(shell command -v uv 2>/dev/null),1,0)
+export DMG_NO_FINDER
+DMG_PYTHON := python3 -B
+ifeq ($(DMG_NO_FINDER),1)
+DMG_PYTHON := uv run --no-project --with ds-store==1.3.4 --with mac-alias==2.2.4 python3 -B
+endif
+.PHONY: build dmg dmg-preview release release-dmg notarize provision generate check-generated test isolation ipc-test worker-test ui-test
+
+build:
+	bash scripts/build.sh
+
+dmg: build
+	$(DMG_PYTHON) scripts/package_dmg.py
+
+dmg-preview:
+	$(DMG_PYTHON) scripts/package_dmg.py --preview
+
+release: check-generated
+	python3 -B scripts/release.py
+	$(DMG_PYTHON) scripts/package_dmg.py --release
+
+# Resume after a packaging failure without rebuilding or re-signing the app.
+release-dmg:
+	NOTARY_PROFILE= $(DMG_PYTHON) scripts/package_dmg.py --release
+
+notarize:
+	python3 -B scripts/package_dmg.py --notarize
+
+provision:
+	bash scripts/build.sh -allowProvisioningUpdates
+
+generate:
+	go run ./tools/protocolgen
+
+check-generated:
+	go run ./tools/protocolgen -check
+
+test: check-generated
+	mkdir -p build
+	python3 -B -m unittest discover -b -s scripts -p 'test_*.py'
+	bash scripts/build-python.sh build/test-python -
+	go test -race -count=1 ./...
+	swiftc -module-cache-path build/ModuleCache -target "$$(uname -m)-apple-macos13.0" -parse-as-library -typecheck macos/Shared/*.swift macos/App/*.swift
+	swiftc -module-cache-path build/ModuleCache -parse-as-library macos/Shared/*.swift macos/Daemon/{Service,ProtocolValidation,Proxies,Vault}.swift scripts/ProtocolFixtures.swift scripts/TestVault.swift scripts/ServiceTests.swift -o build/service-tests
+	build/service-tests
+	swiftc -module-cache-path build/ModuleCache -parse-as-library macos/Shared/*.swift macos/App/Manager.swift scripts/ManagerTests.swift -o build/manager-tests
+	build/manager-tests
+
+isolation:
+	swiftc -module-cache-path build/ModuleCache scripts/Observer.swift -o build/observer-adhoc
+	cp build/observer-adhoc build/observer-signed
+	codesign --force --options runtime --sign "$(SIGN_IDENTITY)" --identifier dev.machms.probe.observer build/observer-signed
+	python3 scripts/isolation.py build/MacKMS.app/Contents/Helpers/kmsd.app/Contents/MacOS/kmsd build/observer-adhoc build/observer-signed
+
+ipc-test:
+	python3 scripts/ipc_test.py
+
+worker-test: check-generated
+	swiftc -module-cache-path build/ModuleCache -parse-as-library macos/Shared/*.swift macos/Daemon/{Service,ProtocolValidation,Proxies,Vault}.swift scripts/ProtocolFixtures.swift scripts/TestVault.swift scripts/HTTPIntegrationTests.swift scripts/WorkerTests.swift -o build/worker-tests
+	python3 scripts/worker_test.py
+	python3 scripts/preview_test.py
+
+ui-test:
+	mkdir -p build
+	swiftc -module-cache-path build/ModuleCache -target "$$(uname -m)-apple-macos13.0" -parse-as-library macos/Shared/*.swift $(filter-out macos/App/KMS.swift,$(wildcard macos/App/*.swift)) scripts/UILayoutTests.swift -o build/layout-tests
+	build/layout-tests

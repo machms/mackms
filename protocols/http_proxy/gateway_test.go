@@ -1,0 +1,316 @@
+package http_proxy
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/machms/mackms/internal/core"
+)
+
+func sample() Config {
+	const pattern = `^/(?P<region>[a-z]{2})/orders/(?P<id>[0-9]+)$`
+	return Config{Hosts: []Domain{
+		{ID: "orders", Input: "orders.test", Origin: "https://orders.example.com", Variables: []Variable{{"API_KEY", "dev/orders", "key"}},
+			Routes: []Route{
+				{ID: "details", Name: "订单详情", Method: "GET", Regex: true, Path: pattern, Output: "/v2/purchases/${id}", Response: "stream"},
+				{ID: "confirm", Name: "确认订单", Method: "POST", Regex: true, Path: pattern, Output: "/v2/purchases/${2}/confirm", Response: "buffer",
+					Uses: []Use{{"API_KEY", "header:Authorization", "Bearer [[kms:API_KEY]]"}, {"USER", "json:/items/0/id", ""}}},
+				{ID: "login", Name: "登录", Method: "POST", Path: "/login", Output: "/oauth/token", Response: "local_ack"},
+			}},
+		{ID: "stock", Input: "inventory.test", Origin: "http://stock.example.com:8888", Routes: []Route{
+			{ID: "stock-route", Name: "库存", Method: "GET", Regex: true, Path: pattern, Output: "/reservations/${region}/${id}", Response: "stream"},
+		}},
+	}}
+}
+
+func TestRoutes(t *testing.T) {
+	c := sample()
+	table, e := compile(c)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, tc := range []struct{ host, method, path, want string }{
+		{"ORDERS.TEST:80", "GET", "/xx/orders/008?tag=b&tag=a", "https://orders.example.com/v2/purchases/008?tag=b&tag=a"},
+		{"orders.test", "POST", "/eu/orders/42", "https://orders.example.com/v2/purchases/42/confirm"},
+		{"inventory.test", "GET", "/us/orders/42?x=%2F", "http://stock.example.com:8888/reservations/us/42?x=%2F"},
+		{"orders.test", "GET", "/health/%41?b=%3D&b=1", "https://orders.example.com/health/%41?b=%3D&b=1"},
+		{"orders.test", "POST", "/login", "https://orders.example.com/oauth/token"},
+	} {
+		m, e := table.match(tc.host, tc.method, tc.path)
+		if e != nil || m.URL != tc.want {
+			t.Fatal(tc, e, m)
+		}
+	}
+	for _, s := range []string{"//host", "/a/%2f", "/a/..", "/%2E", "/x%5Cy", "/a%252Fb", "/%00", "/a#part", "/a?x=%gg", "/a?x=[[kms:AK]]", "https://other/"} {
+		if _, e := table.match("orders.test", "GET", s); e == nil {
+			t.Fatal(s)
+		}
+	}
+	for _, s := range []string{"https://", "ftp://x.test", "https://a.test/path", "https://*.example", "https://${name}", "https://u:p@x", "http://169.254.169.254", "https://127.0.0.1"} {
+		if _, e := parseOrigin(s); e == nil {
+			t.Fatal(s)
+		}
+	}
+	for _, s := range []string{"//host", "/a/..", "/a?b", "/${3}", "/${uid}", "/$1"} {
+		c.Hosts[0].Routes[0].Output = s
+		if _, e := compile(c); e == nil {
+			t.Fatal(s)
+		}
+	}
+	c = sample()
+	c.Hosts[0].Routes = append(c.Hosts[0].Routes, Route{ID: "exact", Name: "精确", Method: "GET", Path: "/us/orders/42", Response: "stream"})
+	t2, _ := compile(c)
+	if m, e := t2.match("orders.test", "GET", "/us/orders/42"); e != nil || m.ID != "exact" || len(m.Candidates) != 2 {
+		t.Fatal("precedence", m, e)
+	}
+}
+func TestVariables(t *testing.T) {
+	c := sample()
+	c.Hosts[0].Routes[0].Uses = []Use{{"AK", "json:/ak", ""}}
+	table, _ := compile(c)
+	m, _ := table.match("orders.test", "GET", "/us/orders/42")
+	s := &scope{}
+	next := func() *transaction { return s.begin(context.Background(), m, map[string]string{"AK": "123"}) }
+	a, b := next(), next()
+	scr := Script{RequestWrites: "AK", SessionWrites: "AK"}
+	newVal := "124"
+	if e := a.write(scr, "AK", "request", &newVal, nil); e != nil {
+		t.Fatal(e)
+	}
+	a.headers = http.Header{"Content-Type": {"application/json"}}
+	a.original = []byte(`{"ak":"[[kms:AK]]"}`)
+	raw, e := a.renderBody()
+	if e != nil || string(raw) != `{"ak":"124"}` {
+		t.Fatal(string(raw), e)
+	}
+	if e = a.write(scr, "AK", "session", &newVal, nil); e == nil {
+		t.Fatal("mutated frozen dependency")
+	}
+	if v, _ := next().get("AK"); v != "123" {
+		t.Fatal("request crossed sessions")
+	}
+	a.sent = true
+	if e = a.write(scr, "AK", "session", &newVal, nil); e != nil {
+		t.Fatal(e)
+	}
+	if e = a.commit(); e != nil {
+		t.Fatal(e)
+	}
+	if v, _ := next().get("AK"); v != "124" {
+		t.Fatal("session was not saved")
+	}
+	if e = b.write(scr, "AK", "session", nil, nil); e != nil || b.commit() == nil {
+		t.Fatal("late write accepted")
+	}
+	tx := next()
+	ttl := 1
+	if tx.write(scr, "AK", "app", &newVal, nil) == nil || tx.write(scr, "AK", "request", &newVal, &ttl) == nil || tx.write(Script{}, "AK", "request", nil, nil) == nil {
+		t.Fatal("invalid scope allowed")
+	}
+	if e = tx.write(scr, "AK", "session", nil, nil); e != nil {
+		t.Fatal(e)
+	}
+	if v, _ := tx.get("AK"); v != "123" {
+		t.Fatal("delete fallback")
+	}
+	tx.changes["AK"] = value{Text: "expired", Expires: time.Now().Add(-time.Second)}
+	if v, _ := tx.get("AK"); v != "123" {
+		t.Fatal("expired fallback")
+	}
+}
+func TestTemplates(t *testing.T) {
+	rr := render{uses: sample().Hosts[0].Routes[1].Uses, lookup: func(k string) (string, bool) { return "汉字\"\\\n[[kms:NEXT]]", true }}
+	h := http.Header{"Content-Type": {"application/json"}}
+	raw, e := rr.body(h, []byte(`{ "items":[{"id":"[[kms:USER]]","other":"[[[kms:USER]]]"}], "amount":1.20 }`))
+	if e != nil || string(raw) != `{ "items":[{"id":"汉字\"\\\n[[kms:NEXT]]","other":"[[kms:USER]]"}], "amount":1.20 }` {
+		t.Fatal(string(raw), e)
+	}
+	for _, body := range []string{`{"items":[{"id":"[[kms:USER]]","id":"123"}]}`, `{"note":"[[kms:USER]]"}`, `{"[[kms:USER]]":"x"}`, `{"items":[{"id":"[[kms:OTHER]]"}]}`, `{"n":"[[kms:"}`} {
+		if _, e := rr.body(h, []byte(body)); e == nil {
+			t.Fatal("invalid template accepted", body)
+		}
+	}
+	for _, head := range []string{"Bearer raw", "Bearer [[kms:USER]]", "Bearer [[kms:API_KEY]]"} {
+		if _, e := rr.headers(http.Header{"Authorization": {head}}); e == nil {
+			t.Fatal("unsafe header accepted")
+		}
+	}
+}
+
+type transportFunc func(*http.Request) (*http.Response, error)
+
+func (f transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func testGateway(t *testing.T, c Config, up http.RoundTripper) (*gateway, string) {
+	t.Helper()
+	table, e := compile(c)
+	if e != nil {
+		t.Fatal(e)
+	}
+	r := core.New(core.Profile{Kind: "http", Name: "orders-dev", Access: "session"})
+	g := &gateway{r: r, routes: table, app: map[string]map[string]string{"orders": {"API_KEY": "synthetic", "USER": "u"}}, grants: map[string]*grant{}, upstream: up}
+	l, e := r.ListenExtra()
+	if e != nil {
+		t.Fatal(e)
+	}
+	r.Revoked = g.revoke
+	r.Sessions.Grant("a", "test-token")
+	g.serve(l)
+	t.Cleanup(r.Close)
+	return g, "http://" + l.Addr().String()
+}
+func invoke(t *testing.T, base, method, path, host, token, body string, headers map[string]string) *http.Response {
+	t.Helper()
+	r, e := http.NewRequest(method, base+path, strings.NewReader(body))
+	if e != nil {
+		t.Fatal(e)
+	}
+	r.Host = host
+	r.Header.Set("X-KMS-Session", token)
+	for k, v := range headers {
+		r.Header.Set(k, v)
+	}
+	res, e := (&http.Client{Timeout: 8 * time.Second}).Do(r)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return res
+}
+func responseData(t *testing.T, r *http.Response) string {
+	t.Helper()
+	defer r.Body.Close()
+	b, e := io.ReadAll(r.Body)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return string(b)
+}
+func TestRealHTTP(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.Host != "orders.example.com" || r.Header.Get("X-KMS-Session") != "" || r.Header.Get("Forwarded") != "" || r.Header.Get("X-KMS-X") != "" {
+			t.Error("headers", r.Header)
+		}
+		w.Header().Set("X-KMS-Session", "untrusted")
+		if r.URL.Path == "/oauth/token" {
+			w.Header().Set("Set-Cookie", "private")
+			fmt.Fprint(w, "private")
+			return
+		}
+		if r.URL.Path == "/v2/purchases/42/confirm" && r.Header.Get("Authorization") != "Bearer synthetic" {
+			t.Error("header not rendered")
+		}
+		b, _ := io.ReadAll(r.Body)
+		fmt.Fprintf(w, "%s %s", r.RequestURI, b)
+	}))
+	defer server.Close()
+	tr := server.Client().Transport.(*http.Transport).Clone()
+	tr.TLSClientConfig.ServerName = "example.com"
+	tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
+	}
+	g, base := testGateway(t, sample(), tr)
+	for _, tc := range []struct {
+		host, token string
+		extra       map[string]string
+	}{
+		{"invalid.test", "test-token", nil}, {"orders.test", "wrong", nil}, {"orders.test", "test-token", map[string]string{"X-KMS-App": "wrong"}},
+		{"orders.test", "test-token", map[string]string{"Authorization": "Bearer raw"}},
+	} {
+		res := invoke(t, base, "POST", "/eu/orders/42", tc.host, tc.token, "", tc.extra)
+		var msg message
+		if res.StatusCode != 200 || json.Unmarshal([]byte(responseData(t, res)), &msg) != nil || msg.Code == 0 || msg.Data != nil {
+			t.Fatal("missing wrapped error")
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatal("rejected request reached upstream")
+	}
+	res := invoke(t, base, "POST", "/eu/orders/42?tag=b&tag=a", "orders.test", "test-token", `{"items":[{"id":"[[kms:USER]]"}]}`, map[string]string{"Authorization": "Bearer [[kms:API_KEY]]", "Forwarded": "x", "X-KMS-X": "x", "Content-Type": "application/json"})
+	if b := responseData(t, res); b != `/v2/purchases/42/confirm?tag=b&tag=a {"items":[{"id":"u"}]}` || res.Header.Get("X-KMS-Session") != "" {
+		t.Fatal(b)
+	}
+	res = invoke(t, base, "POST", "/login", "orders.test", "test-token", "", nil)
+	if b := responseData(t, res); b != `{"code":0,"message":"success","data":null}` || res.Header.Get("Set-Cookie") != "" {
+		t.Fatal(b)
+	}
+	res = invoke(t, base, "POST", "/health?x=%2F&x=b", "orders.test", "test-token", "[[kms:API_KEY]]", nil)
+	if b := responseData(t, res); b != "/health?x=%2F&x=b [[kms:API_KEY]]" {
+		t.Fatal(b)
+	}
+	g.r.Revoke("a")
+	res = invoke(t, base, "GET", "/health", "orders.test", "test-token", "", nil)
+	if res.Header.Get("X-KMS-Error") == "" || hits.Load() != 3 {
+		t.Fatal("revoked grant")
+	}
+	res.Body.Close()
+}
+
+func TestSharedPort(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin socket peer identity")
+	}
+	// Use a private, short path below /tmp (Darwin sockaddr_un is limited).
+	dir, e := os.MkdirTemp("/tmp", "kms-")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer os.Remove(dir)
+	config := sample()
+	config.Group = "shared"
+	cfg, _ := json.Marshal(config)
+	router := core.New(core.Profile{Kind: "http", Access: "session", Router: true})
+	l, e := router.ListenExtra()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = Start(router, l); e != nil {
+		t.Fatal(e)
+	}
+	defer router.Close()
+	for _, app := range []string{"a", "b"} {
+		sock := filepath.Join(dir, app)
+		r, e := core.Open(core.Profile{Kind: "http", Access: "session", Port: 18080, Name: app, Socket: sock, Relay: "private-" + app, HTTP: cfg, Bindings: map[string]string{"kms://dev/orders/key": "fixture"}}, Start)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer r.Close()
+		r.Sessions.Grant(app, "token-"+app)
+		router.Sessions.Grant(app, "token-"+app)
+		router.Register(core.Grant{ID: app, App: app, Secret: "token-" + app, Relay: "private-" + app, Socket: sock, WorkerPID: os.Getpid()})
+	}
+	base := "http://" + l.Addr().String()
+	cross := invoke(t, base, "GET", "/health", "orders.test", "token-a", "", map[string]string{"X-KMS-App": "b"})
+	if cross.Header.Get("X-KMS-Error") != "41001" {
+		t.Fatal("cross-session request")
+	}
+	cross.Body.Close()
+	router.Revoke("a")
+	// A local unknown host reaches the second worker's route check without an external connection.
+	res := invoke(t, base, "GET", "/health", "unknown.test", "token-b", "", map[string]string{"X-KMS-App": "b"})
+	if b := responseData(t, res); res.Header.Get("X-KMS-Error") != "41002" {
+		t.Fatal(b)
+	}
+}
+func TestDialRestrictions(t *testing.T) {
+	for _, ip := range []string{"127.0.0.1", "::1", "169.254.169.254", "224.1.2.3", "0.0.0.0", "fe80::1"} {
+		if allowedIP(net.ParseIP(ip)) {
+			t.Fatal(ip)
+		}
+	}
+	if _, e := dial(context.Background(), "tcp", "127.0.0.1:80"); e == nil {
+		t.Fatal("loopback")
+	}
+}

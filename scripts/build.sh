@@ -1,0 +1,103 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export MACOSX_DEPLOYMENT_TARGET=13.0
+export GOCACHE="$PWD/build/go-cache"
+mkdir -p build
+out="$PWD/build"
+derived=build/DerivedData
+suffix=-beta-dev
+timestamp=--timestamp=none
+if [[ "${1:-}" == --release ]]; then
+    out="${2:?缺少发行构建目录}"
+    derived=build/ReleaseDerivedData
+    suffix=-beta
+    timestamp=--timestamp
+    set -- CODE_SIGN_STYLE=Manual "CODE_SIGN_IDENTITY=${SIGN_IDENTITY:?}" \
+        "PROVISIONING_PROFILE_SPECIFIER=${3:?缺少发行描述文件}" OTHER_CODE_SIGN_FLAGS=--timestamp
+else
+    go run ./tools/protocolgen
+fi
+identity="${SIGN_IDENTITY:-Apple Development}"
+team="${DEVELOPMENT_TEAM:-}"
+if [[ -z "$team" ]]; then
+    team=$(security find-certificate -c "$identity" -p | openssl x509 -noout -subject -nameopt multiline | awk -F'= ' '/organizationalUnitName/{print $2}')
+fi
+if ! [[ "$team" =~ ^[A-Z0-9]{10}$ ]]; then
+    echo '请指定 DEVELOPMENT_TEAM 和 SIGN_IDENTITY（Apple Development）' >&2
+    exit 1
+fi
+base="dev.machms.$team"
+bundle="$out/MacKMS.app"
+app="$bundle/Contents"
+mkdir -p "$app/MacOS" "$app/Library/LaunchAgents" "$app/Helpers" "$app/Resources"
+iconset="$out/AppIcon.iconset"
+mkdir -p "$iconset"
+for size in 16 32 128 256 512; do
+    pixels=$((size * 2))
+    sips -z "$size" "$size" macos/Resources/AppIcon.png \
+        --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    sips -z "$pixels" "$pixels" macos/Resources/AppIcon.png \
+        --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$iconset" -o "$app/Resources/AppIcon.icns"
+
+# Provisioning is only requested when explicitly passed on the command line.
+xcodebuild -project macos/KMS.xcodeproj -scheme kmsd -configuration Release \
+    -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath "$derived" \
+    DEVELOPMENT_TEAM="$team" "$@" -quiet build
+ditto "$derived/Build/Products/Release/kmsd.app" "$app/Helpers/kmsd.app"
+version=$(plutil -extract CFBundleShortVersionString raw "$app/Helpers/kmsd.app/Contents/Info.plist")
+swiftc -module-cache-path build/ModuleCache -target "$(uname -m)-apple-macos13.0" \
+    -O -parse-as-library -o "$app/MacOS/MacKMS" macos/Shared/*.swift macos/App/*.swift
+go build -trimpath -ldflags="-X main.buildVersion=$version$suffix" -o "$app/Helpers/mkms" .
+go build -trimpath -o "$app/Helpers/kms-proxy" ./cmd/kms-proxy
+
+bash scripts/build-python.sh "$app" "$identity" "$team" "$timestamp"
+
+cat > "$app/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>MacKMS</string>
+<key>CFBundleDisplayName</key><string>MacKMS</string>
+<key>CFBundleIdentifier</key><string>$base.gui</string>
+<key>CFBundleExecutable</key><string>MacKMS</string>
+<key>CFBundleIconFile</key><string>AppIcon.icns</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>MacKMSVersion</key><string>$version$suffix</string>
+<key>CFBundleDevelopmentRegion</key><string>en</string>
+<key>CFBundleLocalizations</key><array><string>en</string><string>zh-Hans</string></array>
+<key>LSMinimumSystemVersion</key><string>13.0</string>
+</dict></plist>
+PLIST
+cat > "$app/Library/LaunchAgents/kmsd.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>$base.kmsd</string>
+<key>BundleProgram</key><string>Contents/Helpers/kmsd.app/Contents/MacOS/kmsd</string>
+<key>MachServices</key><dict>
+<key>$base.kmsd.cli</key><true/>
+<key>$base.kmsd.gui</key><true/>
+</dict>
+<key>LimitLoadToSessionType</key><string>Aqua</string>
+</dict></plist>
+PLIST
+
+sign=(codesign --force --options runtime --sign "$identity" "$timestamp")
+"${sign[@]}" --identifier "$base.cli" "$app/Helpers/mkms"
+"${sign[@]}" --identifier "$base.proxy" "$app/Helpers/kms-proxy"
+"${sign[@]}" "$bundle"
+codesign --verify --deep --strict "$bundle"
+for role in gui cli proxy python kmsd; do
+    case "$role" in
+        gui) file="$bundle" ;;
+        cli) file="$app/Helpers/mkms" ;;
+        python) file="$app/Helpers/kms-python" ;;
+        proxy) file="$app/Helpers/kms-proxy" ;;
+        kmsd) file="$app/Helpers/kmsd.app" ;;
+    esac
+    codesign --verify --strict -R="anchor apple generic and certificate leaf[subject.OU] = \"$team\" and identifier \"$base.$role\" and ! (entitlement[\"com.apple.security.get-task-allow\"] exists)" "$file"
+done
+echo "已构建并验签 MacKMS.app ($version$suffix)"

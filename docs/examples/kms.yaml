@@ -1,0 +1,23 @@
+# 保存为项目根目录的 kms.yaml，同目录仅保留一份项目配置。
+# 在项目根目录执行 mkms run dev
+version: 1
+env:
+  BILLING_TOKEN: kms://dev/billing/token
+
+proxies:
+  mysql:
+    name: dev-db
+    prefix: DB
+  redis:
+    name: dev-cache
+    # 省略 prefix 时使用协议定义的 REDIS
+  # aliyun-oss:
+  #   name: dev-files
+  # s3:
+  #   name: dev-bucket
+  # kafka:
+  #   name: dev-events
+
+scripts:
+  dev: go run .
+  server: [./bin/orders, --profile, "local development"]

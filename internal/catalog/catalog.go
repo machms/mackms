@@ -1,0 +1,136 @@
+// Package catalog describes the built-in protocols without linking their handlers into the CLI.
+package catalog
+
+import (
+	"errors"
+	"net"
+	"net/netip"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/machms/mackms/internal/locale"
+)
+
+type Field struct {
+	Key, Label, LabelEN, Default, Pattern, RequiredWith, Type string
+	Required                                                  bool
+	Options                                                   []string
+	Min, MaxItems                                             int
+}
+
+func (f Field) DisplayLabel() string {
+	if f.LabelEN == "" {
+		return f.Label
+	}
+	return locale.Text(f.Label, f.LabelEN)
+}
+
+type Definition struct {
+	Name, EnvPrefix string
+	DefaultPort     int
+	AccessModes     []string
+	Fields          []Field
+	LocalFields     []string
+}
+
+func (d Definition) Supports(access string) bool { return slices.Contains(d.AccessModes, access) }
+
+func (d Definition) Field(key string) (Field, bool) {
+	for _, f := range d.Fields {
+		if f.Key == key {
+			return f, true
+		}
+	}
+	return Field{}, false
+}
+
+// Validate is also applied in the worker before binding any local port. No
+// errors here may contain values provided in the profile.
+func (d Definition) Validate(values map[string]string) error {
+	for key, value := range values {
+		if _, ok := d.Field(key); !ok || len(value) > 4096 || strings.ContainsRune(value, 0) {
+			return errors.New(locale.Text("代理字段无效", "Invalid proxy field"))
+		}
+	}
+	for _, f := range d.Fields {
+		value := values[f.Key]
+		if value == "" {
+			if f.Required || values[f.RequiredWith] != "" {
+				return errors.New(locale.Text("缺少上游必填字段", "A required upstream field is missing"))
+			}
+			continue
+		}
+		if !f.valid(value) {
+			return errors.New(locale.Text("请检查上游字段 ", "Check the upstream field ") + f.DisplayLabel())
+		}
+	}
+	return nil
+}
+
+func validPort(value string) bool {
+	n, err := strconv.ParseUint(value, 10, 16)
+	return err == nil && n > 0
+}
+
+var brokerHost = regexp.MustCompile("^[a-z0-9._-]+$")
+
+// BrokerAddress gives the configuration and Kafka metadata one lookup key.
+func BrokerAddress(address string) (string, bool) {
+	address = strings.ToLower(strings.Trim(address, " \t"))
+	host, port, err := net.SplitHostPort(address)
+	n, parseErr := strconv.ParseUint(port, 10, 16)
+	if err != nil || parseErr != nil || n == 0 || len(port) > 5 || len(host) > 253 {
+		return "", false
+	}
+	if strings.HasPrefix(address, "[") {
+		ip, err := netip.ParseAddr(host)
+		if err != nil || !ip.Is6() || ip.Zone() != "" {
+			return "", false
+		}
+		host = ip.String()
+	} else if !brokerHost.MatchString(host) {
+		return "", false
+	}
+	return net.JoinHostPort(host, strconv.Itoa(int(n))), true
+}
+
+func (f Field) valid(value string) bool {
+	if f.Pattern != "" {
+		if ok, err := regexp.MatchString("^(?:"+f.Pattern+")$", value); err != nil || !ok {
+			return false
+		}
+	}
+	switch f.Type {
+	case "string", "password":
+		return true
+	case "port":
+		return validPort(value)
+	case "integer":
+		n, err := strconv.Atoi(value)
+		return err == nil && n >= f.Min
+	case "select":
+		return slices.Contains(f.Options, value)
+	case "host_list":
+		seen := make(map[string]bool)
+		for entry := range strings.SplitSeq(value, ",") {
+			address, ok := BrokerAddress(entry)
+			if !ok || seen[address] || len(seen) >= f.MaxItems {
+				return false
+			}
+			seen[address] = true
+		}
+		return true
+	case "endpoint":
+		endpoint := strings.TrimSuffix(strings.TrimPrefix(value, "https://"), "/")
+		host, port, hasPort := strings.Cut(endpoint, ":")
+		return len(host) <= 253 && (!hasPort || validPort(port))
+	case "expiry":
+		date, err := time.Parse(time.RFC3339, value)
+		return err == nil && date.After(time.Now())
+	default:
+		return false
+	}
+}

@@ -1,0 +1,184 @@
+import Foundation
+
+enum AppLanguage: String, Sendable {
+  case chinese = "zh-Hans"
+  case english = "en"
+
+  static func preferred(_ languages: [String]) -> AppLanguage {
+    for language in languages {
+      switch language.lowercased().prefix(while: { $0 != "-" && $0 != "_" }) {
+      case "zh": return .chinese
+      case "en": return .english
+      default: continue
+      }
+    }
+    return .english
+  }
+
+  static let system = preferred(Locale.preferredLanguages)
+  // The daemon may process requests from differently localized clients at once.
+  @TaskLocal static var current = system
+}
+
+func L(_ chinese: String, _ english: String) -> String {
+  AppLanguage.current == .chinese ? chinese : english
+}
+
+enum MacKMSVersion {
+  static var about: String {
+    let info = Bundle.main.infoDictionary ?? [:]
+    let number = info["CFBundleShortVersionString"] as? String ?? ""
+    return display(info["MacKMSVersion"] as? String ?? number)
+  }
+
+  static func display(_ version: String) -> String {
+    version.replacingOccurrences(of: "-beta", with: L(" 内测版", " Beta"))
+      .replacingOccurrences(of: "-dev", with: L(" · 开发构建", " · Development"))
+  }
+}
+
+struct Failure: Error {
+  let message: String
+  init(_ message: String) { self.message = message }
+}
+
+// Separate from upstream values and never part of the HTTP configuration or CLI references.
+struct LocalLogin: Codable, Equatable {
+  var username = ""
+  var password = ""
+
+  static func usesUsername(_ kind: String) -> Bool {
+    proxySpecs[kind]?.localFields.contains("username") == true
+  }
+
+  func issue(for kind: String) -> String? {
+    guard let spec = proxySpecs[kind], spec.accessModes.contains("session") else {
+      return L("该代理不支持本地口令", "This proxy does not support local passwords.")
+    }
+    if Self.usesUsername(kind) {
+      guard
+        username.range(of: #"^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,31}\z"#, options: .regularExpression)
+          != nil
+      else {
+        return L(
+          "本地用户名需为 1 至 32 位，以字母、数字或下划线开头，可含 . @ -",
+          "Use 1–32 characters. Start with a letter, digit or underscore. You can also use . @ -")
+      }
+    } else {
+      if !username.isEmpty { return L("该协议仅使用本地令牌", "This protocol uses a local token only.") }
+      if !password.utf8.allSatisfy({ (33...126).contains($0) }) {
+        return L("本地令牌请使用不含空格的可见 ASCII 字符", "Use visible ASCII characters without spaces.")
+      }
+    }
+    if password.isEmpty {
+      return Self.usesUsername(kind)
+        ? L("请输入本地口令", "Enter a local password.") : L("请输入本地令牌", "Enter a local token.")
+    }
+    if password.utf8.count > 4096 || password.rangeOfCharacter(from: .controlCharacters) != nil {
+      return L("口令不能包含控制字符，最多 4096 字节", "Use up to 4096 bytes without control characters.")
+    }
+    return nil
+  }
+}
+
+enum BucketMode: String, Codable {
+  case alias, original
+}
+
+struct Profile: Codable {
+  let name: String
+  let kind: String
+  var values: [String: String]
+  var port: Int?
+  var access: String?
+  var version = UUID().uuidString
+  var http: HTTPConfig?
+  var localLogin: LocalLogin?
+  // Absent on older object-storage profiles, which always used the files alias.
+  var bucketMode: BucketMode?
+  // Assigned only to an authorized, in-memory worker launch.
+  var bindings: [String: String]?
+  var socket: String?
+  var relay: String?
+  var router: Bool?
+
+  var summary: Summary {
+    Summary(
+      name: name, kind: kind, fields: values.keys.sorted(), port: port, access: access,
+      version: version, group: http?.group, detail: http?.summary,
+      localUsername: localLogin?.username,
+      bucketMode: bucketMode)
+  }
+}
+
+struct Summary: Codable, Identifiable {
+  var id: String { name }
+  let name: String
+  let kind: String
+  let fields: [String]
+  let port: Int?
+  let access: String?
+  let version: String
+  var group: String?
+  var detail: String?
+  var localUsername: String?
+  var bucketMode: BucketMode?
+}
+
+struct RuntimeInfo: Codable, Identifiable {
+  let id: String
+  let name: String
+  let kind: String
+  let port: Int
+  let access: String
+  let connections: Int
+  let source: String
+  let started: Int64
+  let expires: Int64
+  let sessions: [String]
+  var version: String?
+  var detail: String?
+  var fixedSession: String?
+}
+
+struct Request: Codable {
+  let action: String
+  var language: String?
+  var name: String?
+  var kind: String?
+  var version: String?
+  var values: [String: String]?
+  var port: Int?
+  var access: String?
+  var refs: [String: String]?
+  var argv: [String]?
+  var cwd: String?
+  var names: [String]?
+  var ttl: Int?
+  var environment: EnvironmentProfile?
+  var http: HTTPConfig?
+  var rebind: Bool?
+  var removedFields: [String]?
+  var localLogin: LocalLogin?
+  var bucketMode: BucketMode?
+}
+
+struct Reply: Codable {
+  var error: String?
+  var profiles: [Summary]?
+  var running: [RuntimeInfo]?
+  var locked: Bool?
+  var env: [String: String]?
+  var environments: [EnvironmentProfile]?
+  var profileRefs: [String: String]?
+  var http: HTTPConfig?
+}
+
+@objc(KMSAPI) protocol KMSAPI {
+  @objc(ping:) func ping(_ reply: @escaping (Bool) -> Void)
+  @objc(send:reply:) func send(_ data: Data, reply: @escaping (Data) -> Void)
+}
+
+func requirement(_ team: String, _ identifier: String) -> String {
+  "anchor apple generic and certificate leaf[subject.OU] = \"\(team)\" and identifier \"\(identifier)\" and ! (entitlement[\"com.apple.security.get-task-allow\"] exists)"
+}

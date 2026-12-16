@@ -1,0 +1,141 @@
+package mysql
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"net"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/machms/mackms/internal/core"
+
+	"github.com/go-mysql-org/go-mysql/client"
+	"github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/server"
+	"github.com/pingcap/tidb/pkg/parser/charset"
+)
+
+// One authentication handler and one TLS upstream per downstream connection.
+type mysqlSession struct {
+	server.EmptyHandler
+	owner    *core.Runtime
+	local    net.Conn
+	remote   *client.Conn
+	db       string
+	password string
+}
+
+func (s *mysqlSession) UseDB(name string) error {
+	s.db = name
+	return nil
+}
+
+func (s *mysqlSession) GetCredential(name string) (server.Credential, bool, error) {
+	w := s.owner
+	value, found := w.Sessions.Lookup(name)
+	if w.Config.Access == "loopback" {
+		value, found = "", name == "kms"
+	}
+	s.password = value
+	return server.Credential{Passwords: []string{value}, AuthPluginName: mysql.AUTH_NATIVE_PASSWORD}, found, nil
+}
+func (s *mysqlSession) OnAuthFailure(*server.Conn, error) {}
+
+func (s *mysqlSession) OnAuthSuccess(local *server.Conn) error {
+	if !s.owner.Sessions.Authorize(s.local, local.GetUser(), s.password) {
+		return errors.New("session expired")
+	}
+	s.password = ""
+	v := s.owner.Config.Values
+	if s.db == "" {
+		s.db = v["database"]
+	}
+	addr := net.JoinHostPort(v["host"], v["port"])
+	ctx := s.owner.Sessions.Context(s.local)
+	remote, err := client.ConnectWithDialer(ctx, "tcp", addr, v["username"], v["password"], s.db, core.UpstreamDialer(s.local), func(c *client.Conn) error {
+		c.SetTLSConfig(s.owner.TLSConfig(v["host"]))
+		c.UnsetCapability(mysql.CLIENT_QUERY_ATTRIBUTES | mysql.CLIENT_LOCAL_FILES | mysql.CLIENT_MULTI_STATEMENTS)
+		if !local.HasCapability(mysql.CLIENT_DEPRECATE_EOF) {
+			c.UnsetCapability(mysql.CLIENT_DEPRECATE_EOF)
+		}
+		for _, flag := range []uint32{mysql.CLIENT_MULTI_RESULTS, mysql.CLIENT_PS_MULTI_RESULTS, mysql.CLIENT_SESSION_TRACK, mysql.CLIENT_FOUND_ROWS} {
+			if local.HasCapability(flag) {
+				if err := c.SetCapability(flag); err != nil {
+					return err
+				}
+			}
+		}
+		id := int(local.CollationID())
+		if id == 0 {
+			id = int(mysql.DEFAULT_COLLATION_ID)
+		}
+		collation, err := charset.GetCollationByID(id)
+		if err != nil {
+			return err
+		}
+		return c.SetCollation(collation.Name)
+	})
+	if err != nil {
+		return errors.New("upstream authentication failed")
+	}
+	// HasCapability on the go-mysql client reports requested optional bits.
+	// CapabilityString reports the negotiated intersection with the server.
+	eof := slices.Contains(strings.Split(remote.CapabilityString(), "|"), mysql.CapNames[mysql.CLIENT_DEPRECATE_EOF])
+	if eof != local.HasCapability(mysql.CLIENT_DEPRECATE_EOF) {
+		remote.Close()
+		return errors.New("incompatible upstream result format")
+	}
+	s.remote = remote
+	return nil
+}
+
+func Start(w *core.Runtime, l net.Listener) error {
+	core.ServeTCP(l, func(c net.Conn) { handle(w, c) })
+	return nil
+}
+
+func handle(w *core.Runtime, c net.Conn) {
+	localServer := server.NewServer("8.0.36-kms", mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, nil)
+	localServer.SetInitialStatus(mysql.SERVER_STATUS_AUTOCOMMIT)
+	localServer.SetCapability(mysql.CLIENT_FOUND_ROWS)
+	localServer.MaxAllowedPacket = 16 << 20
+	session := &mysqlSession{owner: w, local: c}
+	local, err := localServer.NewCustomizedConn(c, session, session)
+	if session.remote != nil {
+		defer session.remote.Close()
+	}
+	if err != nil {
+		return
+	}
+	remote := session.remote.Conn.Conn
+	remote.SetDeadline(time.Time{})
+	c.SetDeadline(time.Time{})
+	// Handshakes are complete. Forward binary responses unchanged. Inspect
+	// only the command byte of reassembled requests, never SQL or result data.
+	go func() { io.Copy(c, remote); c.Close() }()
+	up := session.remote.Conn
+	for {
+		local.ResetSequence()
+		// Leave space for the upstream packet header while reading, avoiding
+		// an additional full-size copy for large requests.
+		var msg bytes.Buffer
+		msg.Write([]byte{0, 0, 0, 0})
+		if err := local.ReadPacketTo(&msg); err != nil || msg.Len() <= 4 {
+			return
+		}
+		command := msg.Bytes()[4]
+		switch command {
+		case mysql.COM_QUIT, mysql.COM_QUERY, mysql.COM_PING, mysql.COM_INIT_DB, mysql.COM_FIELD_LIST,
+			mysql.COM_STMT_PREPARE, mysql.COM_STMT_EXECUTE, mysql.COM_STMT_FETCH, mysql.COM_STMT_CLOSE,
+			mysql.COM_STMT_RESET, mysql.COM_STMT_SEND_LONG_DATA, mysql.COM_RESET_CONNECTION:
+		default:
+			return // includes COM_CHANGE_USER and replication commands
+		}
+		up.ResetSequence()
+		if up.WritePacket(msg.Bytes()) != nil || command == mysql.COM_QUIT {
+			return
+		}
+	}
+}

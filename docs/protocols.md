@@ -1,0 +1,118 @@
+<!-- 由 make generate 根据 config/protocols.yaml 生成。请修改 YAML 后重新生成。 -->
+# 内置协议一览
+
+以下为新建配置时的默认值。代理默认使用会话模式，所有上游字段均由服务端保管。
+
+| 类型 | 名称 | 模块 | 本地端口 | 变量前缀 | 访问策略 |
+| --- | --- | --- | ---: | --- | --- |
+| redis | Redis | [redis](../protocols/redis/) | 16379 | REDIS | session、loopback |
+| mysql | MySQL | [mysql](../protocols/mysql/) | 13306 | DB | session、loopback |
+| aliyun-oss | 阿里云 OSS | [aliyun_oss](../protocols/aliyun_oss/) | 19000 | OSS | session、loopback |
+| s3 | S3 | [s3](../protocols/s3/) | 19001 | S3 | session、loopback |
+| kafka | Kafka | [kafka](../protocols/kafka/) | 19092 | KAFKA | session、loopback |
+| http | HTTP / HTTPS | [http_proxy](../protocols/http_proxy/) | 18081 | HTTP | session |
+
+## Redis
+
+使用 TLS 连接缓存。主机名应与证书一致。
+
+| 上游字段 | 说明 | 类型 | 必填 | 修改时需重新录入完整配置 |
+| --- | --- | --- | --- | --- |
+| host | 上游主机 | string | 是 | 是 |
+| port | 上游端口（默认 6379） | port | 是 | 是 |
+| username | ACL 用户名 | string | 否 | 是 |
+| password | 密码 | password | 是 | 否 |
+| db | 数据库编号 | integer | 否 | 否 |
+
+| 本地引用字段 | 默认环境变量 |
+| --- | --- |
+| host | REDIS_HOST |
+| port | REDIS_PORT |
+| username | REDIS_USERNAME |
+| password | REDIS_PASSWORD |
+
+## MySQL
+
+上游使用 TLS。host 填证书对应的主机名，port 填远程端口。
+
+| 上游字段 | 说明 | 类型 | 必填 | 修改时需重新录入完整配置 |
+| --- | --- | --- | --- | --- |
+| host | 上游主机 | string | 是 | 是 |
+| port | 上游端口（默认 3306） | port | 是 | 是 |
+| username | 用户名 | string | 是 | 是 |
+| password | 密码 | password | 是 | 否 |
+| database | 默认数据库 | string | 否 | 否 |
+
+| 本地引用字段 | 默认环境变量 |
+| --- | --- |
+| host | DB_HOST |
+| port | DB_PORT |
+| username | DB_USERNAME |
+| password | DB_PASSWORD |
+
+## 阿里云 OSS
+
+Endpoint 填写地域域名，使用 STS 时还需填写 token 和 RFC3339 到期时间。
+
+| 上游字段 | 说明 | 类型 | 必填 | 修改时需重新录入完整配置 |
+| --- | --- | --- | --- | --- |
+| endpoint | Endpoint | endpoint | 是 | 是 |
+| region | 区域 | string | 是 | 是 |
+| bucket | 桶名 | string | 是 | 是 |
+| ak | AccessKey ID | string | 是 | 是 |
+| sk | AccessKey Secret | password | 是 | 否 |
+| token | STS 令牌 | password | 否 | 否 |
+| expires | 令牌到期时间 | expiry | 填写 token 时 | 否 |
+
+| 本地引用字段 | 默认环境变量 |
+| --- | --- |
+| endpoint | OSS_ENDPOINT |
+| bucket | OSS_BUCKET |
+| session_token | OSS_SESSION_TOKEN |
+
+## S3
+
+填写支持路径风格寻址的 HTTPS 服务域名，可附端口。使用临时凭据时填写 RFC3339 过期时间。
+
+| 上游字段 | 说明 | 类型 | 必填 | 修改时需重新录入完整配置 |
+| --- | --- | --- | --- | --- |
+| endpoint | Endpoint | endpoint | 是 | 是 |
+| region | 区域 | string | 是 | 是 |
+| bucket | 桶名 | string | 是 | 是 |
+| ak | AccessKey ID | string | 是 | 是 |
+| sk | AccessKey Secret | password | 是 | 否 |
+| token | STS 令牌 | password | 否 | 否 |
+| expires | 令牌到期时间 | expiry | 填写 token 时 | 否 |
+
+| 本地引用字段 | 默认环境变量 |
+| --- | --- |
+| endpoint | S3_ENDPOINT |
+| bucket | S3_BUCKET |
+| session_token | S3_SESSION_TOKEN |
+
+## Kafka
+
+brokers 填写所有允许的节点，格式为 host:port，多个以英文逗号分隔。
+
+| 上游字段 | 说明 | 类型 | 必填 | 修改时需重新录入完整配置 |
+| --- | --- | --- | --- | --- |
+| brokers | Broker 地址列表（最多 32 项） | host_list | 是 | 是 |
+| mechanism | SASL 认证机制（PLAIN、SCRAM-SHA-256、SCRAM-SHA-512） | select | 是 | 是 |
+| username | 用户名 | string | 是 | 是 |
+| password | 密码 | password | 是 | 否 |
+
+| 本地引用字段 | 默认环境变量 |
+| --- | --- |
+| bootstrap_servers | KAFKA_BOOTSTRAP_SERVERS |
+| username | KAFKA_USERNAME |
+| password | KAFKA_PASSWORD |
+
+## HTTP / HTTPS
+
+在 MacKMS.app 配置固定输出 Host、Path 改写、变量和 Python 脚本。共享端口需携带 X-KMS-App。
+
+| 本地引用字段 | 默认环境变量 |
+| --- | --- |
+| base_url | HTTP_BASE_URL |
+| app_id | HTTP_APP_ID |
+| session_token | HTTP_SESSION_TOKEN |

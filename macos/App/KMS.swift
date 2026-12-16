@@ -1,0 +1,459 @@
+import AppKit
+import ServiceManagement
+import SwiftUI
+
+@main struct KMSApp: App {
+  @StateObject private var model = Manager()
+  private static let supportEmail = "help@machms.dev"
+
+  init() {
+    if CommandLine.arguments.dropFirst() == ["--check-connection"] {
+      guard let team = Bundle.main.bundleIdentifier?.split(separator: ".").dropFirst(2).first,
+        exchange(Request(action: "status"), team: String(team)).error == nil
+      else { exit(1) }
+      print("GUI XPC OK")
+      exit(0)
+    }
+  }
+  var body: some Scene {
+    Window("MacKMS", id: "main") { Dashboard().environmentObject(model) }
+      .defaultSize(width: 940, height: 570)
+      .commands {
+        CommandGroup(replacing: .appInfo) {
+          Button(L("关于 MacKMS", "About MacKMS")) {
+            let contact = NSAttributedString(
+              string: Self.supportEmail,
+              attributes: [.foregroundColor: NSColor.labelColor, .font: NSFont.systemFont(ofSize: 13)])
+            NSApp.orderFrontStandardAboutPanel(options: [
+              .applicationVersion: MacKMSVersion.about, .credits: contact,
+            ])
+          }
+        }
+        CommandGroup(replacing: .help) {
+          Text(verbatim: Self.supportEmail)
+        }
+      }
+  }
+}
+
+private enum Page: CaseIterable, Identifiable {
+  case active, secrets, proxies
+  var id: Self { self }
+  var title: String {
+    switch self {
+    case .active: return L("正在运行", "Running")
+    case .secrets: return L("密钥", "Secrets")
+    case .proxies: return L("代理配置", "Proxies")
+    }
+  }
+  var icon: String {
+    switch self {
+    case .active: return "waveform.path.ecg"
+    case .secrets: return "key"
+    case .proxies: return "network"
+    }
+  }
+}
+
+private struct Confirmation: Identifiable {
+  let id = UUID()
+  let title: String
+  let detail: String
+  let request: Request
+  var destructive = true
+}
+
+private struct Dashboard: View {
+  @EnvironmentObject private var model: Manager
+  @State private var page: Page? = .active
+  @State private var search = ""
+  @State private var showProfiles = false
+  @State private var edit: EditItem?
+  @State private var connection: Summary?
+  @State private var pending: Confirmation?
+  @State private var copied: String?
+  @State private var clearCopy: Task<Void, Never>?
+  private var current: Page { page ?? .active }
+  private var available: Bool { model.status == .enabled && model.connected && !model.locked }
+  private var serviceLabel: String {
+    if model.status == .requiresApproval { return L("等待系统批准", "Awaiting approval") }
+    if model.status != .enabled { return L("服务未启用", "Service disabled") }
+    if !model.connected { return L("服务未连接", "Disconnected") }
+    return model.locked ? L("已锁定", "Locked") : L("服务在线", "Service online")
+  }
+  private var pageAction: String {
+    switch current {
+    case .active: return L("查看正在运行的代理", "View Running Proxies")
+    case .secrets: return showProfiles ? L("管理环境配置", "Manage Profiles") : L("管理密钥条目", "Manage Secrets")
+    case .proxies: return L("管理代理配置", "Manage Proxies")
+    }
+  }
+  private func matches(_ name: String, _ kind: String, _ access: String?, fixed: Bool) -> Bool {
+    guard !search.isEmpty else { return true }
+    let spec = proxySpecs[kind]
+    let policy = access.map {
+      $0 == "session" ? L("口令认证 会话", "Password Session") : L("免密", "Passwordless")
+    }
+    let label = kind == "env" ? L("环境变量", "Environment variables") : accessLabel(access, kind, fixed)
+    return [name, kind, spec?.name, spec?.category, access, policy, label]
+      .contains { $0?.localizedCaseInsensitiveContains(search) == true }
+  }
+  private func accessLabel(_ access: String?, _ kind: String, _ fixed: Bool) -> String {
+    if fixed {
+      return LocalLogin.usesUsername(kind) ? L("固定口令", "Fixed password") : L("固定令牌", "Fixed token")
+    }
+    return access == "session" ? L("口令认证", "Password") : L("免密", "Passwordless")
+  }
+  private func durationLabel(_ minutes: Int) -> String {
+    if minutes < 60 { return L("\(minutes) 分钟", "\(minutes) minutes") }
+    let hours = minutes / 60
+    return L("\(hours) 小时", hours == 1 ? "1 hour" : "\(hours) hours")
+  }
+  private func connectionCount(_ count: Int) -> String {
+    L("\(count) 条连接", count == 1 ? "1 connection" : "\(count) connections")
+  }
+  private func sessionCount(_ count: Int) -> String {
+    L("\(count) 个会话", count == 1 ? "1 session" : "\(count) sessions")
+  }
+  private func launchInfo(_ p: RuntimeInfo) -> String {
+    let time = Date(timeIntervalSince1970: Double(p.started)).formatted(date: .omitted, time: .standard)
+    let source = L("\(p.source) 于 \(time) 启动", "Started by \(p.source) at \(time)")
+    return p.sessions.isEmpty ? source : source + " · " + sessionCount(p.sessions.count)
+  }
+  private func copy(_ value: String) {
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(value, forType: .string)
+    copied = L("已复制", "Copied")
+    clearCopy?.cancel()
+    clearCopy = Task {
+      try? await Task.sleep(nanoseconds: 2_000_000_000)
+      if !Task.isCancelled { copied = nil }
+    }
+  }
+  private func clearDialogs() {
+    pending = nil
+    edit = nil
+    connection = nil
+    clearCopy?.cancel()
+    copied = nil
+    search = ""
+  }
+  var body: some View {
+    NavigationSplitView {
+      List(Page.allCases, selection: $page) { p in
+        Label(p.title, systemImage: p.icon).badge(
+          p == .active && available ? model.running.count : 0)
+      }.navigationSplitViewColumnWidth(min: 155, ideal: 175)
+        .safeAreaInset(edge: .bottom) {
+          HStack {
+            Circle().fill(available ? Color.green : Color.orange).frame(width: 7, height: 7)
+            Text(serviceLabel).font(.callout)
+            Spacer()
+            if available {
+              Button {
+                Task { _ = await model.perform(Request(action: "lock")) }
+              } label: {
+                Image(systemName: "lock")
+              }.buttonStyle(.plain)
+                .accessibilityLabel(L("锁定 MacKMS", "Lock MacKMS"))
+                .help(L("锁定并断开所有代理连接", "Lock MacKMS and disconnect all proxies"))
+            }
+          }.padding()
+        }
+    } detail: {
+      VStack(spacing: 0) {
+        if current == .secrets {
+          Picker(L("密钥", "Secrets"), selection: $showProfiles) {
+            Text(L("密钥条目", "Secret Entries")).tag(false)
+            Text(L("环境配置（Profile）", "Profiles")).tag(true)
+          }.pickerStyle(.segmented).labelsHidden().fixedSize()
+            .frame(maxWidth: .infinity, alignment: .leading).padding()
+          Divider()
+        }
+        if model.status == .requiresApproval {
+          placeholder(
+            pageAction,
+            L(
+              "请在「系统设置 → 通用 → 登录项与扩展」中允许 MacKMS 在后台运行。",
+              "Allow MacKMS to run in the background in System Settings → General → Login Items & Extensions."
+            ), L("打开登录项设置", "Open Login Items")
+          ) { model.enable() }
+        } else if model.status != .enabled {
+          placeholder(
+            pageAction, L("请先启用本机 MacKMS 服务。", "Enable the local MacKMS service to continue."),
+            L("启用后台服务", "Enable Background Service")
+          ) { model.enable() }
+        } else if !model.connected {
+          placeholder(
+            pageAction, L("暂时无法连接本机 MacKMS 服务。", "Could not connect to the local MacKMS service."),
+            L("重新连接", "Reconnect")
+          ) {
+            Task { await model.refresh() }
+          }
+        } else if model.locked {
+          placeholder(pageAction, L("MacKMS 已锁定，请先解锁。", "Unlock MacKMS to continue."), L("解锁", "Unlock")) {
+            Task { _ = await model.perform(Request(action: "unlock")) }
+          }
+        } else if current == .secrets && showProfiles {
+          EnvironmentProfiles(copy: copy)
+        } else {
+          content.searchable(text: $search, prompt: L("按别名、协议或策略查找", "Alias, protocol, or policy"))
+        }
+      }.navigationTitle(current.title)
+        .toolbar {
+          if let copied { Text(copied).foregroundStyle(.secondary) }
+          if available {
+            Button {
+              Task { await model.refresh() }
+            } label: {
+              Label(L("刷新", "Refresh"), systemImage: "arrow.clockwise")
+            }
+            if current == .active, !model.running.isEmpty {
+              Button(L("全部停止", "Stop All"), role: .destructive) {
+                pending = Confirmation(
+                  title: L("停止所有代理？", "Stop all proxies?"),
+                  detail: L(
+                    "将停止所有运行中的代理，断开连接并撤销全部会话。代理配置会保留。",
+                    "All running proxies will stop, all clients will disconnect, and all sessions will end. Saved settings will be kept."
+                  ),
+                  request: Request(action: "stop-all"))
+              }
+            }
+            if current != .secrets || !showProfiles {
+              Button {
+                add()
+              } label: {
+                Label(
+                  current == .secrets ? L("新增密钥", "New Secret") : L("新增代理", "New Proxy"), systemImage: "plus")
+              }
+            }
+          }
+        }
+    }
+    .frame(minWidth: 760, minHeight: 450)
+    .onChange(of: page) { _ in search = "" }
+    .onChange(of: model.locked) { if $0 { clearDialogs() } }
+    .onReceive(
+      DistributedNotificationCenter.default().publisher(
+        for: Notification.Name("com.apple.screenIsLocked"))
+    ) { _ in
+      clearDialogs()
+      model.screenLocked()
+    }
+    .sheet(item: $edit) {
+      ConfigurationSheet(item: $0, backToChooser: add).environmentObject(model)
+    }
+    .sheet(item: $connection) {
+      ConnectionSettings(proxy: $0, copy: copy).environmentObject(model)
+    }
+    .alert(
+      pending?.title ?? "",
+      isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
+      presenting: pending
+    ) { p in
+      Button(L("取消", "Cancel"), role: .cancel) {}
+      Button(L("确认", "Confirm"), role: p.destructive ? .destructive : nil) {
+        Task { _ = await model.perform(p.request) }
+      }
+    } message: { p in
+      Text(p.detail)
+    }
+    .alert(
+      L("操作失败", "Operation Failed"),
+      isPresented: Binding(
+        get: { model.failure != nil && edit == nil && connection == nil },
+        set: { if !$0 { model.failure = nil } })
+    ) {
+      Button(L("好", "OK"), role: .cancel) {}
+    } message: {
+      Text(model.failure ?? "")
+    }
+    .task {
+      while !Task.isCancelled {
+        await model.refresh()
+        try? await Task.sleep(nanoseconds: 2_000_000_000)
+      }
+    }
+  }
+  private func add() {
+    edit = EditItem(original: nil, kind: current == .secrets ? "env" : "")
+  }
+  private func placeholder(
+    _ title: String, _ detail: String, _ label: String, action: @escaping () -> Void
+  ) -> some View {
+    VStack(spacing: 12) {
+      Image(systemName: current.icon).font(.system(size: 36)).foregroundStyle(.secondary)
+      Text(title).font(.title2.bold())
+      Text(detail).foregroundStyle(.secondary).multilineTextAlignment(.center)
+      Button(label, action: action).buttonStyle(.borderedProminent)
+    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+  private func stopLocal(_ id: String) {
+    pending = Confirmation(
+      title: L("停止固定口令连接？", "Stop direct access?"),
+      detail: L(
+        "将断开使用固定口令的连接。其他会话不受影响。",
+        "Clients using saved local credentials will disconnect. Other sessions will stay active."),
+      request: Request(action: "revoke", name: id))
+  }
+
+  @ViewBuilder private func proxyActions(_ p: Summary) -> some View {
+    let active = model.running.first { $0.name == p.name }
+    if p.access == "session" {
+      Button(L("连接参数", "Connection Settings")) { connection = p }
+      if let id = active?.fixedSession {
+        Button(L("停止直连", "Stop Direct Access")) { stopLocal(id) }
+      } else if p.localUsername != nil {
+        Menu(L("启动代理", "Start Proxy")) {
+          ForEach([30, 60, 480], id: \.self) { minutes in
+            Button(durationLabel(minutes)) {
+              Task {
+                _ = await model.perform(
+                  Request(action: "start-local", name: p.name, version: p.version, ttl: minutes * 60))
+              }
+            }
+          }
+        }.fixedSize().disabled(model.busy)
+      }
+    } else if active == nil {
+      Menu(L("启动免密代理", "Start Without Password")) {
+        ForEach([30, 60, 480], id: \.self) { m in
+          let duration = durationLabel(m)
+          Button(duration) {
+            pending = Confirmation(
+              title: L("开启免密代理 \(p.name)？", "Start \(p.name) without a password?"),
+              detail: L(
+                "\(duration)内，其他能连接此端口的本机程序也能使用代理。",
+                "For \(duration), any local app that can reach this port can use the proxy."),
+              request: Request(
+                action: "start", access: "loopback", names: [p.name], ttl: m * 60),
+              destructive: false)
+          }
+        }
+      }.fixedSize()
+    }
+  }
+
+  @ViewBuilder private var content: some View {
+    if current == .active {
+      let live = model.running.filter {
+        matches($0.name, $0.kind, $0.access, fixed: $0.fixedSession != nil)
+      }
+      if live.isEmpty {
+        placeholder(
+          search.isEmpty ? L("暂无正在运行的代理", "No running proxies") : L("没有匹配的代理", "No matching proxies"),
+          L("也可以通过 mkms run 申请会话。", "You can also start a session with mkms run."),
+          L("前往代理配置", "Go to Proxies")
+        ) {
+          page = .proxies
+        }
+      } else {
+        List(live) { p in
+          HStack(spacing: 14) {
+            Image(systemName: "circle.fill").font(.caption).foregroundStyle(.green)
+            VStack(alignment: .leading, spacing: 6) {
+              Text(p.name).font(.headline)
+              if let detail = HTTPConfig.localizedSummary(p.detail) {
+                Text(L("运行版本", "Version") + " \((p.version ?? "").prefix(8)) · \(detail)").font(.callout)
+              }
+              let policy = accessLabel(p.access, p.kind, p.fixedSession != nil)
+              Text("\(proxySpecs[p.kind]?.name ?? p.kind) · \(policy) · \(connectionCount(p.connections))")
+                .foregroundStyle(.secondary)
+              Text(launchInfo(p)).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 6) {
+              Text("127.0.0.1:\(String(p.port))").monospaced()
+              let expiry = Date(timeIntervalSince1970: Double(p.expires)).formatted(
+                date: .omitted, time: .standard)
+              Text(L("最早到期 \(expiry)", "First expiry \(expiry)"))
+                .foregroundStyle(.secondary)
+            }
+            Button(L("复制地址", "Copy Address")) { copy("127.0.0.1:\(p.port)") }
+            Menu(L("管理", "Manage")) {
+              if p.kind == "http", let item = model.profiles.first(where: { $0.name == p.name }) {
+                Button(L("查看配置", "View Settings")) { HTTPWindow.open(item, model: model) }
+              }
+              if let id = p.fixedSession {
+                Button(L("停止固定口令连接", "Stop Direct Access")) { stopLocal(id) }
+              }
+              ForEach(p.sessions.filter { $0 != p.fixedSession }, id: \.self) { s in
+                Button(L("撤销会话 \(s.prefix(8))", "Revoke Session \(s.prefix(8))")) {
+                  pending = Confirmation(
+                    title: L("撤销该会话？", "Revoke this session?"),
+                    detail: L("仅断开此会话的连接。", "Only clients in this session will disconnect."),
+                    request: Request(action: "revoke", name: s))
+                }
+              }
+              Button(L("停止代理", "Stop Proxy"), role: .destructive) {
+                pending = Confirmation(
+                  title: L("停止 \(p.name)？", "Stop \(p.name)?"),
+                  detail: L(
+                    "将断开 \(p.connections) 条连接并撤销 \(p.sessions.count) 个会话，保留配置。",
+                    "This closes \(connectionCount(p.connections)) and revokes \(sessionCount(p.sessions.count)). Your settings are kept."),
+                  request: Request(action: "stop", name: p.id))
+              }
+            }.fixedSize()
+          }.padding(.vertical, 10)
+        }
+      }
+    } else {
+      let rows = model.profiles.filter {
+        ((current == .secrets) == ($0.kind == "env"))
+          && matches($0.name, $0.kind, $0.access, fixed: $0.localUsername != nil)
+      }
+      if rows.isEmpty {
+        placeholder(
+          search.isEmpty ? L("暂无配置", "No saved settings") : L("没有匹配的配置", "No matching entries"),
+          L("保存后仅展示字段和引用。", "Only field names and references are shown after saving."),
+          current == .secrets ? L("新增密钥", "New Secret") : L("新增代理", "New Proxy")
+        ) { add() }
+      } else {
+        List(rows) { p in
+          HStack(spacing: 12) {
+            Image(systemName: p.kind == "env" ? "key" : (proxySpecs[p.kind]?.icon ?? "network"))
+              .font(.title2).foregroundStyle(
+                .tint)
+            VStack(alignment: .leading, spacing: 6) {
+              Text(p.name).font(.headline)
+              if let detail = HTTPConfig.localizedSummary(p.detail) { Text(detail).font(.callout) }
+              let policy = accessLabel(p.access, p.kind, p.localUsername != nil)
+              Text(
+                p.kind == "env"
+                  ? L("环境变量 · ", "Environment variables · ") + p.fields.joined(separator: ", ")
+                  : "\(proxySpecs[p.kind]?.name ?? p.kind) · \(policy) · 127.0.0.1:\(String(p.port ?? 0))"
+              ).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if p.kind == "env" {
+              Menu(L("复制引用", "Copy Reference")) {
+                ForEach(p.fields, id: \.self) { key in
+                  Button(key) { copy("kms://\(p.name)/\(key)") }
+                }
+              }.fixedSize()
+            } else if proxySpecs[p.kind] != nil {
+              proxyActions(p)
+            }
+            Button(L("编辑", "Edit")) {
+              if p.kind == "http" {
+                HTTPWindow.open(p, model: model)
+              } else {
+                edit = EditItem(original: p, kind: p.kind)
+              }
+            }
+            Button(role: .destructive) {
+              pending = Confirmation(
+                title: L("删除 \(p.name)？", "Delete \(p.name)?"),
+                detail: L(
+                  "将删除 Keychain 条目并关闭关联的全部代理连接。",
+                  "This deletes the Keychain entry and closes all associated proxy connections."),
+                request: Request(action: "remove", name: p.name, version: p.version))
+            } label: {
+              Label(L("删除", "Delete"), systemImage: "trash").labelStyle(.iconOnly)
+            }
+          }.padding(.vertical, 9)
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,89 @@
+// !$*UTF8*$!
+{
+  archiveVersion = 1;
+  classes = {};
+  objectVersion = 77;
+  objects = {
+    100000000000000000000001 = {
+      isa = PBXProject;
+      attributes = { LastUpgradeCheck = 1620; TargetAttributes = {
+        200000000000000000000001 = { ProvisioningStyle = Automatic; SystemCapabilities = {
+          com.apple.Keychain = {enabled = 1;};
+        };};
+      };};
+      buildConfigurationList = 300000000000000000000001;
+      compatibilityVersion = "Xcode 16.0";
+      developmentRegion = en;
+      knownRegions = (en,Base,);
+      mainGroup = 400000000000000000000001;
+      productRefGroup = 400000000000000000000002;
+      projectDirPath = "";
+      projectRoot = "";
+      targets = (200000000000000000000001,);
+    };
+    200000000000000000000001 = {
+      isa = PBXNativeTarget;
+      buildConfigurationList = 300000000000000000000002;
+      buildPhases = (500000000000000000000001,500000000000000000000002,);
+      buildRules = ();
+      dependencies = ();
+      fileSystemSynchronizedGroups = (400000000000000000000003,400000000000000000000004,);
+      name = kmsd;
+      productName = kmsd;
+      productReference = 600000000000000000000001;
+      productType = "com.apple.product-type.application";
+    };
+    300000000000000000000001 = {
+      isa = XCConfigurationList;
+      buildConfigurations = (700000000000000000000001,);
+      defaultConfigurationName = Release;
+      defaultConfigurationIsVisible = 0;
+    };
+    300000000000000000000002 = {
+      isa = XCConfigurationList;
+      buildConfigurations = (700000000000000000000002,);
+      defaultConfigurationName = Release;
+      defaultConfigurationIsVisible = 0;
+    };
+    400000000000000000000001 = {
+      isa = PBXGroup;
+      children = (400000000000000000000003,400000000000000000000004,400000000000000000000002,);
+      sourceTree = "<group>";
+    };
+    400000000000000000000002 = {
+      isa = PBXGroup;
+      children = (600000000000000000000001,);
+      name = Products;
+      sourceTree = "<group>";
+    };
+    400000000000000000000003 = {isa = PBXFileSystemSynchronizedRootGroup; path = Daemon; sourceTree = "<group>"; };
+    400000000000000000000004 = {isa = PBXFileSystemSynchronizedRootGroup; path = Shared; sourceTree = "<group>"; };
+    500000000000000000000001 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+    500000000000000000000002 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+    600000000000000000000001 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = kmsd.app; sourceTree = BUILT_PRODUCTS_DIR; };
+    700000000000000000000001 = {isa = XCBuildConfiguration; name = Release; buildSettings = {
+      SDKROOT = macosx;
+      ALWAYS_SEARCH_USER_PATHS = NO;
+      SWIFT_VERSION = 5.0;
+      MACOSX_DEPLOYMENT_TARGET = 13.0;
+      ENABLE_HARDENED_RUNTIME = YES;
+      SWIFT_OPTIMIZATION_LEVEL = "-O";
+    }; };
+    700000000000000000000002 = {isa = XCBuildConfiguration; name = Release; buildSettings = {
+      GENERATE_INFOPLIST_FILE = YES;
+      INFOPLIST_KEY_LSUIElement = YES;
+      INFOPLIST_KEY_CFBundleDisplayName = "MacKMS Service";
+      PRODUCT_NAME = kmsd;
+      PRODUCT_BUNDLE_IDENTIFIER = "dev.machms.$(DEVELOPMENT_TEAM).kmsd";
+      CURRENT_PROJECT_VERSION = 1;
+      MARKETING_VERSION = 0.1.0;
+      CODE_SIGN_STYLE = Automatic;
+      CODE_SIGN_IDENTITY = "Apple Development";
+      CODE_SIGN_ENTITLEMENTS = kmsd.entitlements;
+      CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+      ENABLE_APP_SANDBOX = NO;
+      ENABLE_DEBUG_DYLIB = NO;
+    }; };
+  };
+  rootObject = 100000000000000000000001;
+}

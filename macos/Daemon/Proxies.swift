@@ -1,0 +1,481 @@
+import Foundation
+import Security
+
+// The supervisor serializes requests. Any incomplete exchange permanently
+// invalidates the channel: a late counter has no ID to correlate it with.
+final class WorkerChannel {
+  private let input: FileHandle
+  private let output: FileHandle
+  private var valid = true
+
+  init(input: FileHandle, output: FileHandle) throws {
+    self.input = input
+    self.output = output
+    for handle in [input, output] {
+      let fd = handle.fileDescriptor
+      let flags = fcntl(fd, F_GETFL)
+      guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+        throw Failure(L("无法建立代理控制通道", "Could not open the proxy control channel."))
+      }
+    }
+  }
+
+  private func transfer(
+    _ fd: Int32, event: Int32, count: Int, deadline: DispatchTime,
+    operation: (Int, Int) -> Int
+  ) throws {
+    var offset = 0
+    var descriptor = pollfd(fd: fd, events: Int16(event), revents: 0)
+    while offset < count {
+      let now = DispatchTime.now().uptimeNanoseconds
+      guard now < deadline.uptimeNanoseconds else {
+        throw Failure(L("代理响应超时", "The proxy did not respond in time."))
+      }
+      let ms = Int32(clamping: (deadline.uptimeNanoseconds - now + 999_999) / 1_000_000)
+      let ready = poll(&descriptor, 1, ms)
+      if ready < 0 && errno == EINTR { continue }
+      guard ready > 0, descriptor.revents & descriptor.events != 0 else {
+        throw Failure(
+          ready == 0
+            ? L("代理响应超时", "The proxy did not respond in time.")
+            : L("代理控制通道已断开", "The proxy control channel was disconnected."))
+      }
+      let size = operation(offset, count - offset)
+      if size < 0 && (errno == EINTR || errno == EAGAIN) { continue }
+      guard size > 0 else {
+        throw Failure(L("代理控制通道已断开", "The proxy control channel was disconnected."))
+      }
+      offset += size
+    }
+  }
+
+  func exchange(_ request: Data, timeout: DispatchTimeInterval = .seconds(3)) throws -> UInt32 {
+    guard valid else {
+      throw Failure(L("代理控制通道已失效", "The proxy control channel is no longer valid."))
+    }
+    valid = false
+    let deadline = DispatchTime.now() + timeout
+    let writer = input.fileDescriptor
+    let reader = output.fileDescriptor
+    try request.withUnsafeBytes { bytes in
+      guard let base = bytes.baseAddress, !bytes.isEmpty else {
+        throw Failure(L("代理请求为空", "The proxy request is empty."))
+      }
+      try transfer(writer, event: POLLOUT, count: bytes.count, deadline: deadline) {
+        write(writer, base + $0, $1)
+      }
+    }
+    var value: UInt32 = 0
+    try withUnsafeMutableBytes(of: &value) { bytes in
+      try transfer(reader, event: POLLIN, count: bytes.count, deadline: deadline) {
+        read(reader, bytes.baseAddress! + $0, $1)
+      }
+    }
+    valid = true
+    return UInt32(bigEndian: value)
+  }
+}
+
+// Anonymous pipes only. Neither argv nor the worker's environment contains a
+// profile. Responses are four-byte counters, never upstream errors or headers.
+private final class Worker {
+  let process = Process()
+  private let input = Pipe()
+  private let output = Pipe()
+  private var channel: WorkerChannel?
+  private var closed = false
+  var isRunning: Bool { !closed && process.isRunning }
+  private let exited = DispatchSemaphore(value: 0)
+  let id = UUID().uuidString
+  let profile: Summary
+  let started = Int64(Date().timeIntervalSince1970)
+  let source: String
+  let dependencies: Set<String>
+  let socket: String?
+  let relay: String?
+  var grants = [String: Date]()
+  var watchers = [String: DispatchSourceProcess]()
+  var fixedSession: String?
+
+  init(_ p: Profile, team: String, url: URL, source: String) throws {
+    profile = p.summary
+    self.source = source
+    dependencies = p.http?.dependencies ?? []
+    socket = p.socket
+    relay = p.relay
+    let rule = try verifiedHelper(url, team: team, role: "proxy")
+    if p.http?.hasScripts == true {
+      _ = try verifiedHelper(
+        url.deletingLastPathComponent().appendingPathComponent("kms-python"),
+        team: team, role: "python")
+    }
+    process.executableURL = url
+    process.environment = ["MACKMS_LANGUAGE": AppLanguage.current.rawValue]
+    process.standardInput = input
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    process.terminationHandler = { [exited] _ in exited.signal() }
+    try process.run()
+    do {
+      // Check the running process too, before sending the upstream profile.
+      try verifiedProcess(process, rule: rule)
+      channel = try WorkerChannel(
+        input: input.fileHandleForWriting, output: output.fileHandleForReading)
+      // A saved local login is enabled only by an explicit grant.
+      var startup = p
+      startup.localLogin = nil
+      // Records saved before bucketMode used files. Keep that choice explicit
+      // at the worker boundary so upgrading cannot reveal an existing bucket.
+      if proxySpecs[p.kind]?.supportsBucketMode == true && p.bucketMode == nil {
+        startup.bucketMode = .alias
+      }
+      _ = try send(startup)
+    } catch {
+      close()
+      throw error
+    }
+  }
+
+  func send<T: Encodable>(_ message: T) throws -> Int {
+    guard isRunning, let channel else {
+      throw Failure(L("代理进程已退出", "The proxy process has exited."))
+    }
+    var data = try JSONEncoder().encode(message)
+    data.append(10)
+    let value: UInt32
+    do {
+      value = try channel.exchange(data)
+    } catch {
+      close()
+      throw error
+    }
+    guard value != UInt32.max else {
+      throw Failure(
+        L(
+          "代理启动或更新失败，请检查端口和配置",
+          "Could not start or update the proxy. Check the port and configuration."))
+    }
+    return Int(value)
+  }
+
+  func close() {
+    guard !closed else { return }
+    closed = true
+    watchers.values.forEach { $0.cancel() }
+    watchers.removeAll()
+    try? input.fileHandleForWriting.close()
+    try? output.fileHandleForReading.close()
+    if process.isRunning && exited.wait(timeout: .now() + 0.3) == .timedOut {
+      process.terminate()
+      if exited.wait(timeout: .now() + 1) == .timedOut && process.isRunning {
+        kill(process.processIdentifier, SIGKILL)
+        _ = exited.wait(timeout: .now() + 1)
+      }
+    }
+    if let socket {
+      unlink(socket)
+      rmdir((socket as NSString).deletingLastPathComponent)
+    }
+  }
+}
+
+private struct GrantMessage: Encodable {
+  let action = "grant"
+  let id: String
+  let secret: String
+  let expires: Int64
+  var username: String?
+  var app: String?
+  var socket: String?
+  var relay: String?
+  var workerPID: pid_t?
+}
+
+final class Proxies {
+  private let team: String
+  private let executable: URL
+  private var workers = [String: Worker]()
+  private var routers = [String: Worker]()
+  private let queue = DispatchQueue(label: "kms.proxies")
+  private let timer: DispatchSourceTimer
+
+  init(
+    team: String,
+    executable: URL = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent(
+      "kms-proxy")
+  ) {
+    self.team = team
+    self.executable = executable
+    timer = DispatchSource.makeTimerSource(queue: queue)
+    timer.setEventHandler { [weak self] in self?.expire(probeRouters: true) }
+    timer.schedule(deadline: .now() + 1, repeating: 1)
+    timer.resume()
+  }
+  deinit { timer.cancel() }
+
+  func validateHTTP(_ config: HTTPConfig) throws {
+    _ = try inspectHTTP(
+      HTTPPreview(action: "validate", config: config), executable: executable, team: team)
+  }
+
+  private func start(_ profile: Profile, source: String) throws -> Worker {
+    guard let group = profile.http?.group, !group.isEmpty else {
+      return try Worker(profile, team: team, url: executable, source: source)
+    }
+    if let router = routers[group] {
+      guard router.profile.port == profile.port else {
+        throw Failure(L("共享组端口冲突", "The port conflicts with the shared group."))
+      }
+    } else {
+      let cfg = Profile(
+        name: group, kind: "http", values: [:], port: profile.port, access: "session", router: true)
+      routers[group] = try Worker(cfg, team: team, url: executable, source: source)
+    }
+    var p = profile
+    let dir = "/private/tmp/kms-" + UUID().uuidString
+    guard mkdir(dir, 0o700) == 0 else {
+      throw Failure(L("无法建立共享端口的私有通道", "Could not create a private channel for the shared port."))
+    }
+    p.socket = dir + "/app.sock"
+    p.relay = UUID().uuidString + UUID().uuidString
+    do { return try Worker(p, team: team, url: executable, source: source) } catch {
+      rmdir(dir)
+      throw error
+    }
+  }
+
+  private func cleanupRouters() {
+    for (group, router) in routers
+    where !workers.values.contains(where: { $0.profile.group == group }) {
+      routers.removeValue(forKey: group)
+      router.close()
+    }
+  }
+
+  // If relay state is uncertain, only this shared group must be torn down.
+  private func removeGroup(_ group: String) {
+    routers.removeValue(forKey: group)?.close()
+    for (name, w) in workers where w.profile.group == group {
+      workers.removeValue(forKey: name)
+      w.close()
+    }
+  }
+
+  private func revokeRelay(_ group: String, _ grant: String) -> Bool {
+    guard let router = routers[group],
+      (try? router.send(["action": "revoke", "id": grant])) != nil
+    else {
+      removeGroup(group)
+      return false
+    }
+    return true
+  }
+
+  private func remove(_ name: String) {
+    guard let w = workers.removeValue(forKey: name) else { return }
+    if let group = w.profile.group, !group.isEmpty {
+      for id in w.grants.keys {
+        if !revokeRelay(group, id) { break }
+      }
+    }
+    w.close()
+    cleanupRouters()
+  }
+
+  @discardableResult
+  func open(
+    _ profiles: [Profile], pid: pid_t?, ttl: Int, restart: Bool = false, fromGUI: Bool = false,
+    fixed: Bool = false
+  ) throws -> [String:
+    [String: String]]
+  {
+    try queue.sync {
+      expire()
+      if fixed {
+        guard fromGUI, pid == nil, !restart, (1...28800).contains(ttl),
+          profiles.count == 1, let p = profiles.first, p.access == "session",
+          let login = p.localLogin, login.issue(for: p.kind) == nil
+        else {
+          throw Failure(
+            L(
+              "请在应用中配置本地连接参数并选择有效期", "Configure local credentials in the app and choose a duration."
+            ))
+        }
+        guard workers[p.name]?.fixedSession == nil else {
+          throw Failure(L("固定口令已启用", "Fixed credentials are already active."))
+        }
+      }
+      if restart {
+        guard pid == nil, profiles.count == 1, let p = profiles.first,
+          p.access == "loopback", workers[p.name]?.profile.access == "loopback"
+        else {
+          throw Failure(L("只能重启正在运行的免密代理", "You can only restart a running passwordless proxy."))
+        }
+        remove(p.name)
+      }
+      var local = [String: [String: String]]()
+      var started = [(String, String)]()
+      let until = Date().addingTimeInterval(TimeInterval(ttl))
+      do {
+        for p in profiles {
+          guard let spec = proxySpecs[p.kind], let port = p.port, (1024...65535).contains(port)
+          else { throw Failure(L("无效代理配置", "Invalid proxy configuration.")) }
+          let mode = pid != nil || fixed ? "session" : "loopback"
+          guard p.access == mode, spec.accessModes.contains(mode) else {
+            throw Failure(L("访问策略不匹配", "The access policies do not match."))
+          }
+          let worker: Worker
+          if let existing = workers[p.name] {
+            guard mode == "session", existing.profile.version == p.version,
+              existing.profile.access == mode
+            else {
+              throw Failure(
+                L("代理已在运行或访问策略冲突", "The proxy is already running or the access policies conflict."))
+            }
+            worker = existing
+          } else {
+            worker = try start(
+              p,
+              source: pid != nil ? "mkms run" : fromGUI ? "MacKMS.app" : "mkms proxy")
+            workers[p.name] = worker
+          }
+          let grant = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+          started.append((p.name, grant))
+          worker.grants[grant] = until
+          guard mode == "session" else { continue }
+          let name = p.name
+          if let pid {
+            let source = DispatchSource.makeProcessSource(
+              identifier: pid, eventMask: .exit, queue: queue)
+            source.setEventHandler { [weak self] in self?.drop(name, grant) }
+            worker.watchers[grant] = source
+            source.resume()
+            guard kill(pid, 0) == 0 else {
+              throw Failure(L("申请会话的进程已退出", "The process that requested the session has exited."))
+            }
+          } else {
+            worker.fixedSession = grant
+          }
+          let login = fixed ? p.localLogin : nil
+          let secret = login?.password ?? (UUID().uuidString + UUID().uuidString)
+          var message = GrantMessage(
+            id: grant, secret: secret, expires: Int64(until.timeIntervalSince1970.rounded(.up)),
+            username: login?.username)
+          _ = try worker.send(message)
+          if let group = p.http?.group, !group.isEmpty {
+            guard let router = routers[group] else {
+              throw Failure(L("共享监听不可用", "The shared listener is unavailable."))
+            }
+            message.app = name
+            message.socket = worker.socket
+            message.relay = worker.relay
+            message.workerPID = worker.process.processIdentifier
+            _ = try router.send(message)
+          }
+          if !fixed {
+            let shared = p.http?.group.isEmpty == false
+            let originalBucket =
+              spec.supportsBucketMode && p.bucketMode == .original ? p.values["bucket"] : nil
+            local[name] = spec.localValues(
+              port: port, grant: grant, secret: secret, app: shared ? name : "",
+              bucket: originalBucket)
+          }
+        }
+        return local
+      } catch {
+        for (name, grant) in started { drop(name, grant) }
+        cleanupRouters()
+        throw error
+      }
+    }
+  }
+
+  private func expire(probeRouters: Bool = false) {
+    let now = Date()
+    for (name, w) in workers {
+      if !w.isRunning {
+        remove(name)
+        continue
+      }
+      for (id, expiry) in w.grants where expiry <= now { drop(name, id) }
+    }
+    for (group, router) in routers {
+      if !router.isRunning || (probeRouters && (try? router.send(["action": "status"])) == nil) {
+        removeGroup(group)
+      }
+    }
+  }
+  private func drop(_ name: String, _ grant: String) {
+    guard let w = workers[name], w.grants.removeValue(forKey: grant) != nil else { return }
+    if w.fixedSession == grant { w.fixedSession = nil }
+    w.watchers.removeValue(forKey: grant)?.cancel()
+    if let group = w.profile.group, !group.isEmpty, !revokeRelay(group, grant) {
+      return
+    }
+    if w.grants.isEmpty || (try? w.send(["action": "revoke", "id": grant])) == nil {
+      remove(name)
+    }
+  }
+  func snapshot() -> [RuntimeInfo] {
+    queue.sync {
+      expire(probeRouters: true)
+      var result = [RuntimeInfo]()
+      for (name, w) in workers {
+        guard let n = try? w.send(["action": "status"]), let end = w.grants.values.min() else {
+          remove(name)
+          continue
+        }
+        result.append(
+          RuntimeInfo(
+            id: w.id, name: name, kind: w.profile.kind, port: w.profile.port!,
+            access: w.profile.access!, connections: n, source: w.source, started: w.started,
+            expires: Int64(end.timeIntervalSince1970),
+            sessions: w.profile.access == "session" ? w.grants.keys.sorted() : [],
+            version: w.profile.version, detail: w.profile.detail, fixedSession: w.fixedSession
+          ))
+      }
+      return result.filter { workers[$0.name] != nil }.sorted { $0.name < $1.name }
+    }
+  }
+  func revoke(_ grant: String) throws {
+    try queue.sync {
+      guard
+        let name = workers.first(where: {
+          $0.value.profile.access == "session" && $0.value.grants[grant] != nil
+        })?.key
+      else {
+        throw Failure(L("会话不存在", "The session does not exist."))
+      }
+      drop(name, grant)
+    }
+  }
+  func stop(_ name: String, byID: Bool) throws {
+    try queue.sync {
+      if !byID && name == "--all" {
+        removeAll()
+        return
+      }
+      guard let key = workers.first(where: { byID ? $0.value.id == name : $0.key == name })?.key
+      else {
+        throw Failure(
+          L("代理未运行或实例已变更", "The proxy is no longer running or the instance has changed."))
+      }
+      remove(key)
+    }
+  }
+  func close(_ names: [String]) {
+    queue.sync {
+      for (name, w) in workers where names.contains(name) || !w.dependencies.isDisjoint(with: names)
+      {
+        remove(name)
+      }
+    }
+  }
+  private func removeAll() {
+    workers.values.forEach { $0.close() }
+    workers.removeAll()
+    routers.values.forEach { $0.close() }
+    routers.removeAll()
+  }
+  func closeAll() { queue.sync { removeAll() } }
+}

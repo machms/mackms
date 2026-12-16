@@ -1,0 +1,30 @@
+<!-- 由 make generate 根据 config/protocols.yaml 生成。请修改 YAML 后重新生成。 -->
+# 内置协议一览
+
+以下为新建配置时的默认值。代理默认使用会话模式，所有上游字段均由服务端保管。
+
+| 类型 | 名称 | 模块 | 本地端口 | 变量前缀 | 访问策略 |
+| --- | --- | --- | ---: | --- | --- |
+{{- range .Protocols}}
+| {{.ID}} | {{.Name}} | [{{.Module}}](../protocols/{{.Module}}/) | {{.DefaultPort}} | {{.EnvPrefix}} | {{join .AccessModes "、"}} |
+{{- end}}
+{{range .Protocols}}
+## {{.Name}}
+
+{{.Description}}
+{{- if .Fields}}
+
+| 上游字段 | 说明 | 类型 | 必填 | 修改时需重新录入完整配置 |
+| --- | --- | --- | --- | --- |
+{{- range .Fields}}
+| {{.Key}} | {{.Label}}{{if .Default}}（默认 {{.Default}}）{{end}}{{if .Options}}（{{join .Options "、"}}）{{end}}{{if .MaxItems}}（最多 {{.MaxItems}} 项）{{end}} | {{.Type}} | {{if .IsRequired}}是{{else if .RequiredWith}}填写 {{.RequiredWith}} 时{{else}}否{{end}} | {{if .Target}}是{{else}}否{{end}} |
+{{- end}}
+{{- end}}
+
+| 本地引用字段 | 默认环境变量 |
+| --- | --- |
+{{- $prefix := .EnvPrefix}}
+{{- range .Local}}
+| {{.Key}} | {{$prefix}}_{{upper .Key}} |
+{{- end}}
+{{end -}}

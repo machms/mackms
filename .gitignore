@@ -1,0 +1,14 @@
+/build/
+/.idea/
+.DS_Store
+xcuserdata/
+*.xcuserstate
+__pycache__/
+*.p12
+*.pfx
+*.pem
+*.key
+*.provisionprofile
+.env
+.env.*
+!.env.kms.example

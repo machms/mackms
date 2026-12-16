@@ -1,0 +1,508 @@
+import SwiftUI
+
+struct EditItem: Identifiable {
+  let id = UUID()
+  let original: Summary?
+  let kind: String
+}
+
+struct ConfigurationSheet: View {
+  let item: EditItem
+  var backToChooser: (() -> Void)?
+  @State private var selected: String?
+  @Environment(\.dismiss) private var dismiss
+  @EnvironmentObject private var model: Manager
+
+  var body: some View {
+    let kind = selected ?? item.kind
+    if kind.isEmpty {
+      VStack(alignment: .leading, spacing: 14) {
+        Text(L("新增代理", "New Proxy")).font(.title2.bold())
+        ForEach(protocolList) { spec in
+          Button {
+            if spec.id == "http" {
+              dismiss()
+              HTTPWindow.open(nil, model: model, back: backToChooser)
+            } else {
+              selected = spec.id
+            }
+          } label: {
+            HStack(spacing: 14) {
+              Image(systemName: spec.icon).font(.title2).foregroundStyle(.tint).frame(width: 34)
+              VStack(alignment: .leading, spacing: 4) {
+                Text(spec.name).font(.headline)
+                Text(spec.categoryLabel)
+                  .foregroundStyle(.secondary).font(.callout)
+              }
+              Spacer()
+              Image(systemName: "chevron.right").foregroundStyle(.secondary)
+            }.padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+          }.buttonStyle(.plain)
+        }
+        HStack {
+          Spacer()
+          Button(L("取消", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
+        }
+      }.padding(20).frame(width: 490)
+    } else {
+      Editor(
+        EditItem(original: item.original, kind: kind),
+        back: item.kind.isEmpty ? { selected = nil } : nil
+      ).id(kind)
+    }
+  }
+}
+
+extension ProtocolSpec {
+  var categoryLabel: String {
+    switch id {
+    case "redis":
+      return L("主机、端口、ACL 用户名、密码和数据库编号", "Host, port, ACL username, password, and database number")
+    case "mysql": return L("主机、端口、用户名、密码和默认数据库", "Host, port, username, password, and default database")
+    case "s3", "aliyun-oss":
+      return L("Endpoint、区域、桶、访问密钥和临时凭据", "Endpoint, region, bucket, access keys, and temporary credentials")
+    case "kafka": return L("Broker 列表、认证方式、用户名和密码", "Brokers, authentication, username, and password")
+    default: return L("域名 · Path 改写 · 变量 · 脚本", "Domains · Path rewriting · Variables · Scripts")
+    }
+  }
+}
+
+// The editor only receives existing field names. Untouched values stay in kmsd.
+struct SecretDraft {
+  let original: Summary?
+  private(set) var fields: [String]
+  private(set) var removed = Set<String>()
+  private(set) var values = [String: String]()
+
+  init(_ original: Summary?) {
+    self.original = original
+    fields = original?.fields ?? []
+  }
+
+  mutating func add(_ key: String) {
+    guard !fields.contains(key) else { return }
+    fields.append(key)
+    values[key] = ""
+  }
+
+  mutating func set(_ key: String, to value: String) {
+    // A focused SecureField can commit once more when its row disappears.
+    guard fields.contains(key), !removed.contains(key) else { return }
+    values[key] = value
+  }
+
+  mutating func remove(_ key: String) {
+    if original?.fields.contains(key) == true {
+      removed.insert(key)
+    } else {
+      fields.removeAll { $0 == key }
+      values[key] = nil
+    }
+  }
+
+  mutating func undoRemoval(_ key: String) { removed.remove(key) }
+
+  var complete: Bool {
+    fields.count > removed.count && (!removed.isEmpty || !values.isEmpty)
+      && values.allSatisfy { removed.contains($0.key) || !$0.value.isEmpty }
+  }
+
+  func request(name: String) -> Request {
+    // Older services must reject deletions instead of silently ignoring them.
+    Request(
+      action: removed.isEmpty ? "save" : "save-secret-fields", name: name, kind: "env",
+      version: original?.version, values: values.filter { !removed.contains($0.key) },
+      removedFields: removed.isEmpty ? nil : removed.sorted())
+  }
+}
+
+struct Editor: View {
+  let back: (() -> Void)?
+  @State private var temporary = false
+  let item: EditItem
+  @EnvironmentObject private var model: Manager
+  @Environment(\.dismiss) private var dismiss
+  @State private var name: String
+  @State private var kind: String
+  @State private var port: String
+  @State private var access: String
+  @State private var bucketMode: BucketMode
+  @State private var entries = [String: String]()
+  @State private var secret: SecretDraft
+  @State private var addingField = false
+  @State private var pendingField: String?
+  @FocusState private var focusedField: String?
+  @State private var problem: String?
+  @State private var saving = false
+
+  init(_ item: EditItem, back: (() -> Void)? = nil) {
+    self.back = back
+    self.item = item
+    let old = item.original
+    _name = State(initialValue: old?.name ?? "")
+    _temporary = State(initialValue: old?.fields.contains("token") == true && item.kind != "env")
+    _kind = State(initialValue: item.kind)
+    _port = State(
+      initialValue: (old?.port ?? proxySpecs[item.kind]?.defaultPort).map(String.init) ?? "")
+    _access = State(initialValue: old?.access ?? defaultAccess)
+    _bucketMode = State(initialValue: old.map { $0.bucketMode ?? .alias } ?? .original)
+    _secret = State(initialValue: SecretDraft(item.kind == "env" ? old : nil))
+  }
+  private var spec: ProtocolSpec? { proxySpecs[kind] }
+  private var objectStorage: Bool { spec?.supportsBucketMode == true }
+  private var title: String {
+    if let spec {
+      return item.original == nil
+        ? L("新增 \(spec.name) 代理", "New \(spec.name) Proxy")
+        : L("编辑 \(spec.name) 代理", "Edit \(spec.name) Proxy")
+    }
+    return item.original == nil ? L("新增密钥", "New Secret") : L("编辑密钥", "Edit Secret")
+  }
+  private var fieldsTitle: String {
+    if kind == "env" { return L("可注入字段", "Fields for Injection") }
+    return objectStorage ? L("上游信息", "Upstream") : L("上游信息 · 仅代理", "Upstream · Proxy Only")
+  }
+  private var validAlias: Bool {
+    name.utf8.count <= 128
+      && name.range(
+        of: #"^[A-Za-z0-9_][A-Za-z0-9_-]*(?:/[A-Za-z0-9_-]+)*\z"#, options: .regularExpression)
+        != nil
+  }
+  private var duplicate: Bool {
+    item.original == nil && model.profiles.contains { $0.name == name }
+  }
+  private var conflict: Bool {
+    guard spec != nil, let number = Int(port) else { return false }
+    return model.profiles.contains { $0.port == number && $0.name != item.original?.name }
+  }
+  private var proxyFields: [InputField] { spec?.fields ?? [] }
+
+  private func retained(_ key: String) -> Bool {
+    entries[key] == nil && item.original?.fields.contains(key) == true
+  }
+
+  private func value(_ field: InputField) -> String {
+    let typed = entries[field.key] ?? ""
+    return item.original == nil && typed.isEmpty ? field.preset : typed
+  }
+
+  private func required(_ field: InputField) -> Bool {
+    field.required
+      || (temporary && ["token", "expires"].contains(field.key))
+      || (!field.requiredWith.isEmpty
+        && (retained(field.requiredWith) || !(entries[field.requiredWith] ?? "").isEmpty))
+  }
+
+  private var complete: Bool {
+    guard !conflict, validAlias, !duplicate else { return false }
+    if kind == "env" { return secret.complete }
+    guard !proxyFields.isEmpty, (1024...65535).contains(Int(port) ?? 0),
+      spec?.accessModes.contains(access) == true
+    else {
+      return false
+    }
+    for field in proxyFields where required(field) {
+      if !retained(field.key) && value(field).isEmpty { return false }
+    }
+    if let old = item.original {
+      return !entries.isEmpty || old.access != access || old.port != Int(port)
+        || (objectStorage && (old.bucketMode ?? .alias) != bucketMode)
+    }
+    return true
+  }
+
+  private func secretRow(_ key: String) -> some View {
+    LabeledContent(key) {
+      if secret.removed.contains(key) {
+        Text(L("待删除", "Pending deletion")).foregroundStyle(.red)
+        Button(L("撤销", "Undo")) {
+          secret.undoRemoval(key)
+          problem = nil
+        }
+      } else {
+        if secret.values[key] == nil {
+          Text(L("已配置", "Configured")).foregroundStyle(.secondary)
+          Button(L("替换", "Replace")) {
+            secret.set(key, to: "")
+            focusedField = key
+          }
+        } else {
+          SecureField(
+            key, text: Binding(get: { secret.values[key] ?? "" }, set: { secret.set(key, to: $0) }),
+            prompt: Text(L("必填", "Required"))
+          ).labelsHidden().focused($focusedField, equals: key)
+        }
+        Button(L("删除", "Delete"), role: .destructive) {
+          secret.remove(key)
+          problem = nil
+        }.help(L("删除字段 \(key)", "Delete field \(key)"))
+      }
+    }.accessibilityElement(children: .contain)
+  }
+
+  @ViewBuilder private func input(_ field: InputField) -> some View {
+    let key = field.key
+    let label = field.label
+    let binding = Binding(get: { entries[key] ?? "" }, set: { entries[key] = $0 })
+    if retained(key) {
+      LabeledContent(label) {
+        Text(L("已配置", "Configured")).foregroundStyle(.secondary)
+        Button(L("替换", "Replace")) { entries[key] = "" }
+      }
+    } else if field.type == .select && !field.sensitive {
+      Picker(label, selection: binding) {
+        Text(required(field) ? L("请选择", "Select") : L("可选", "Optional")).tag("")
+        ForEach(field.options, id: \.self) { Text($0).tag($0) }
+      }
+    } else {
+      let prompt =
+        item.original == nil && !field.preset.isEmpty
+        ? L("留空使用 \(field.preset)", "Leave blank for \(field.preset)")
+        : (required(field) ? L("必填", "Required") : L("可选", "Optional"))
+      if field.sensitive {
+        SecureField(label, text: binding, prompt: Text(prompt))
+      } else {
+        TextField(
+          label, text: binding,
+          prompt: Text(
+            kind == "redis" && key == "username" ? L("留空使用默认用户", "Leave blank for the default user") : prompt)
+        )
+      }
+    }
+  }
+  private func finishAddingField() {
+    guard let key = pendingField else { return }
+    pendingField = nil
+    secret.add(key)
+    focusedField = key
+    problem = nil
+  }
+  private func clearValues() {
+    entries.removeAll()
+    secret = SecretDraft(nil)
+  }
+  private func proxyRequest() -> Request {
+    let changed = Dictionary(
+      uniqueKeysWithValues: proxyFields.compactMap { field -> (String, String)? in
+        if retained(field.key) { return nil }
+        return (field.key, value(field))
+      })
+    return Request(
+      action: "save", name: name, kind: kind, version: item.original?.version, values: changed,
+      port: Int(port), access: access, bucketMode: objectStorage ? bucketMode : nil)
+  }
+  private func save() {
+    saving = true
+    let q = kind == "env" ? secret.request(name: name) : proxyRequest()
+    Task {
+      if await model.perform(q) {
+        clearValues()
+        dismiss()
+      } else {
+        problem = model.failure ?? L("服务正在更新，请重试", "The service is busy. Try again.")
+        model.failure = nil
+      }
+      saving = false
+    }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack {
+        Text(title).font(.title2.bold())
+        Spacer()
+        if let back {
+          Button(L("更换协议", "Change Protocol")) {
+            entries.removeAll()
+            back()
+          }.disabled(saving)
+        }
+      }
+      Form {
+        Section(L("基本信息", "General")) {
+          TextField(
+            L("别名", "Alias"), text: $name, prompt: Text(kind == "env" ? "dev/billing" : "dev-" + kind)
+          )
+            .disabled(item.original != nil)
+          if duplicate {
+            Text(L("别名已存在。", "This alias is already in use.")).foregroundStyle(.red)
+          } else if !name.isEmpty && !validAlias {
+            Text(
+              L(
+                "别名可用字母、数字、下划线、连字符和分层路径。",
+                "Use letters, digits, underscores, and hyphens. Separate path segments with /.")
+            ).foregroundStyle(.red)
+          }
+          if kind != "env" {
+            TextField(L("本地端口", "Local Port"), text: $port)
+            if !(1024...65535).contains(Int(port) ?? 0) {
+              Text(L("本地端口应为 1024 到 65535。", "Enter a local port from 1024 to 65535.")).foregroundStyle(.red)
+            } else if conflict {
+              Text(L("本地端口已被其他配置使用。", "Another proxy already uses this local port.")).foregroundStyle(.red)
+            }
+            Picker(L("访问策略", "Access Policy"), selection: $access) {
+              ForEach(spec?.accessModes ?? [], id: \.self) { mode in
+                Text(mode == "session" ? L("口令认证", "Password") : L("免密", "Passwordless")).tag(mode)
+              }
+            }.pickerStyle(.segmented)
+            if access == "loopback" {
+              Text(
+                L(
+                  "启动后，能访问该端口的所有本机程序均可借用上游权限。",
+                  "Any local app that can reach this port can use the upstream account.")
+              ).foregroundStyle(.orange)
+              if item.original?.localUsername != nil {
+                Text(
+                  L(
+                    "改为免密会清除固定的本地凭据。", "Switching to passwordless access clears your saved local credentials."
+                  )
+                ).foregroundStyle(.orange)
+              }
+            } else {
+              Text(
+                L(
+                  "在代理列表的「连接参数」中设置固定口令，也可使用 mkms run。",
+                  "Set a local password in Connection Settings or use mkms run.")
+              ).foregroundStyle(.secondary)
+            }
+            if objectStorage {
+              Picker(L("客户端桶名", "Client Bucket"), selection: $bucketMode) {
+                Text(L("使用原桶名", "Original name")).tag(BucketMode.original)
+                Text(L("别名 files（实验性）", "files alias (experimental)")).tag(BucketMode.alias)
+              }.pickerStyle(.segmented)
+              Text(bucketMode == .original
+                  ? L(
+                    "客户端可见真实桶名，列表响应原样返回。",
+                    "Clients see the original bucket name. List responses pass through unchanged.")
+                  : L(
+                    "客户端使用 files。代理会替换列表中的桶名，可能影响兼容性。",
+                    "Clients use files. Replacing the bucket name in list responses may affect compatibility."
+                  )
+              )
+                .foregroundStyle(.secondary)
+            }
+            if item.original != nil {
+              Text(
+                L(
+                  "变更上游地址或账号时，请同时替换全部已配置的上游字段。保存会断开原有连接。",
+                  "If the upstream address or account changes, re-enter all upstream fields. Saving disconnects existing clients."
+                )
+              ).foregroundStyle(.secondary)
+            }
+            if let hint = spec?.hint, !hint.isEmpty {
+              Text(hint).foregroundStyle(.secondary)
+            }
+          }
+        }
+        Section(fieldsTitle) {
+          if kind == "env" {
+            ForEach(secret.fields, id: \.self) { key in secretRow(key) }
+            Button { addingField = true } label: {
+              Label(L("添加字段", "Add Field"), systemImage: "plus")
+            }
+          } else {
+            ForEach(proxyFields, id: \.key) { field in
+              if field.key == "token" {
+                Toggle(L("临时凭据", "Temporary Credentials"), isOn: $temporary).onChange(of: temporary) { on in
+                  for key in ["token", "expires"] { entries[key] = on ? nil : "" }
+                }
+              }
+              if temporary || !["expires", "token"].contains(field.key) {
+                input(field)
+              }
+            }
+          }
+        }
+      }.formStyle(.grouped).disabled(saving)
+      if let problem { Text(problem).foregroundStyle(.red) }
+      HStack {
+        if secret.removed.isEmpty {
+          Text(L("由 kmsd 保存至本机 Keychain", "Stored by kmsd in the local Keychain")).foregroundStyle(.secondary)
+        } else if secret.removed.count == secret.fields.count {
+          Text(L("请至少保留一个字段，或添加新字段。", "Keep at least one field or add a new one.")).foregroundStyle(.red)
+        } else {
+          let count = secret.removed.count
+          Text(
+            L(
+              "保存后将删除 \(count) 个字段",
+              count == 1 ? "Saving deletes 1 field." : "Saving deletes \(count) fields.")
+          )
+            .foregroundStyle(.red)
+        }
+        Spacer()
+        Button(L("取消", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
+        Button(L("保存", "Save")) { save() }.buttonStyle(.borderedProminent).disabled(
+          !complete || saving || model.busy)
+      }
+    }.padding(20).frame(width: 520, height: 590)
+      .sheet(isPresented: $addingField, onDismiss: finishAddingField) {
+        AddFieldSheet(existing: secret.fields) { pendingField = $0 }
+      }
+      .onAppear {
+        if item.original == nil, let spec {
+          var candidate = spec.defaultPort
+          while model.profiles.contains(where: { $0.port == candidate }) && candidate < 65535 {
+            candidate += 1
+          }
+          port = String(candidate)
+        }
+      }
+      .onDisappear { clearValues() }
+      .onChange(of: model.locked) {
+        if $0 {
+          clearValues()
+          dismiss()
+        }
+      }
+      .onReceive(
+        DistributedNotificationCenter.default().publisher(
+          for: Notification.Name("com.apple.screenIsLocked"))
+      ) { _ in
+        clearValues()
+        dismiss()
+      }
+  }
+}
+
+struct AddFieldSheet: View {
+  let existing: [String]
+  let add: (String) -> Void
+  @Environment(\.dismiss) private var dismiss
+  @State private var name = ""
+  @FocusState private var focused: Bool
+
+  static func issue(for name: String, existing: [String]) -> String? {
+    if name.isEmpty { return L("请输入字段名", "Enter a field name.") }
+    if name.utf8.count > 128 { return L("字段名最多 128 个字符", "Field names can have up to 128 characters.") }
+    if name.range(of: #"^[A-Za-z_][A-Za-z0-9_]*\z"#, options: .regularExpression) == nil {
+      return L(
+        "只能用英文字母、数字和下划线，不能以数字开头",
+        "Use letters A–Z or a–z, digits, and underscores. The first character cannot be a digit.")
+    }
+    return existing.contains(name) ? L("字段名已存在", "This field name is already in use.") : nil
+  }
+
+  var body: some View {
+    let issue = Self.issue(for: name, existing: existing)
+    VStack(alignment: .leading, spacing: 12) {
+      Text(L("添加字段", "Add Field")).font(.headline)
+      LabeledContent(L("字段名", "Field Name")) {
+        TextField(L("字段名", "Field Name"), text: $name, prompt: Text(L("例如 token", "e.g. token")))
+          .labelsHidden().textFieldStyle(.roundedBorder).disableAutocorrection(true)
+          .focused($focused)
+      }
+      if let issue, !name.isEmpty {
+        Text(issue).font(.callout).foregroundStyle(.red)
+      }
+      HStack {
+        Spacer()
+        Button(L("取消", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
+        Button(L("确定", "OK")) {
+          add(name)
+          dismiss()
+        }.keyboardShortcut(.defaultAction).disabled(issue != nil)
+      }
+    }.padding(20).frame(width: 360)
+      .onAppear { focused = true }
+  }
+}

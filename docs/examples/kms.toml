@@ -1,0 +1,29 @@
+# 保存为项目根目录的 kms.toml。只保留应用实际用到的引用。
+# 在项目根目录执行 mkms run dev
+[env]
+BILLING_TOKEN = "kms://dev/billing/token"
+
+[proxy.mysql]
+name = "dev-db"
+prefix = "DB"
+
+[proxy.redis]
+name = "dev-cache"
+prefix = "REDIS"
+
+# 需要对象存储或消息队列时取消对应小节的注释。
+# [proxy.aliyun-oss]
+# name = "dev-files"
+# prefix = "OSS"
+
+# [proxy.s3]
+# name = "dev-bucket"
+# prefix = "S3"
+
+# [proxy.kafka]
+# name = "dev-events"
+# prefix = "KAFKA"
+
+[scripts]
+dev = "go run ."
+server = ["./bin/orders", "--profile", "local development"]
