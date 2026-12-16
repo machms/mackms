@@ -1,6 +1,38 @@
 import Foundation
 import ServiceManagement
 
+// Anonymous connections exercise the actual timeout and reply handling without
+// registering a job or contacting a user's kmsd.
+private final class TestPeer: NSObject, NSXPCListenerDelegate, KMSAPI {
+  enum Mode { case slowPing, slowStatus, online }
+  let mode: Mode
+  init(_ mode: Mode) { self.mode = mode }
+  func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection)
+    -> Bool
+  {
+    connection.exportedInterface = NSXPCInterface(with: KMSAPI.self)
+    connection.exportedObject = self
+    connection.resume()
+    return true
+  }
+  func ping(_ reply: @escaping (Bool) -> Void) {
+    if mode == .slowPing {
+      DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { reply(true) }
+    } else {
+      reply(true)
+    }
+  }
+  func send(_ data: Data, reply: @escaping (Data) -> Void) {
+    precondition(mode != .slowPing)
+    let bytes = try! JSONEncoder().encode(Reply(serviceBuild: "new"))
+    if mode == .slowStatus {
+      DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { reply(bytes) }
+    } else {
+      reply(bytes)
+    }
+  }
+}
+
 // Drive the GUI state machine directly, without an XPC service or user data.
 @main @MainActor struct ManagerTests {
   @MainActor private final class Fixture {
@@ -31,6 +63,120 @@ import ServiceManagement
       pending!.resume(returning: reply)
       pending = nil
     }
+  }
+
+  private static func checkTimeouts() {
+    for mode in [TestPeer.Mode.slowPing, .slowStatus, .online] {
+      let peer = TestPeer(mode)
+      let listener = NSXPCListener.anonymous()
+      listener.delegate = peer
+      listener.resume()
+      defer { listener.invalidate() }
+      let result = withExtendedLifetime(peer) {
+        exchange(
+          Request(action: "status"), connection: NSXPCConnection(listenerEndpoint: listener.endpoint),
+          timeout: .milliseconds(200))
+      }
+      if mode == .online {
+        precondition(result.error == nil && result.serviceBuild == "new")
+      } else {
+        precondition(result.error == L("后台服务响应超时。", "The background service timed out."))
+      }
+    }
+  }
+
+  private static func checkRegistration() async throws {
+    var removals = 0
+    var registrations = 0
+    let domain = "SMAppServiceErrorDomain"
+    try await reregisterAgent(status: { .notRegistered }, unregister: {
+      removals += 1
+      throw NSError(domain: domain, code: kSMErrorJobNotFound)
+    }, register: {
+      registrations += 1
+      if registrations == 1 { throw NSError(domain: domain, code: Int(EPERM)) }
+    })
+    precondition(removals == 1 && registrations == 2)
+    try await reregisterAgent(status: { .requiresApproval }, unregister: {}, register: {
+      preconditionFailure("registered without approval")
+    })
+    do {
+      try await reregisterAgent(status: { .enabled }, unregister: {
+        throw NSError(domain: domain, code: kSMErrorInvalidSignature)
+      }, register: { preconditionFailure("ignored an invalid signature") })
+      preconditionFailure("lost the registration error")
+    } catch {}
+  }
+
+  private static func checkDisconnectedRepair() async {
+    let fixture = Fixture()
+    var status: SMAppService.Status = .enabled
+    var unavailable = true
+    let model = Manager(
+      serviceStatus: { status }, expectedBuild: "current",
+      replaceService: {
+        fixture.replacements += 1
+        if fixture.replacements == 1 { throw Failure("registration failed") }
+        unavailable = false
+        fixture.serviceBuild = "current"
+      }
+    ) { request, _ in
+      if unavailable && fixture.delay.isEmpty { return Reply(error: "unreachable") }
+      return await fixture.send(request)
+    }
+    precondition(model.serviceChange == nil)
+    await model.refresh()
+    await model.reconnect()
+    precondition(!model.connected && model.connectionError == "unreachable")
+    precondition(model.serviceChange == .repair && !model.needsServiceUpdate)
+    await model.updateService()
+    status = .requiresApproval
+    await model.updateService(.repair)
+    await model.refresh()
+    precondition(model.serviceChange == nil && fixture.replacements == 0)
+    status = .enabled
+    await model.refresh()
+    await model.updateService(.repair)
+    precondition(model.failure != nil && model.serviceChange == .repair && !model.busy)
+    fixture.delay = "status"
+    let stalePoll = Task { await model.refresh() }
+    await fixture.waitForRequest()
+    await model.updateService(.repair)
+    fixture.resume(Reply(error: "old failure"))
+    await stalePoll.value
+    precondition(model.connected && model.connectionError == nil && model.failure == nil)
+    precondition(model.serviceChange == nil && !model.busy)
+    // A reconnect, lock or change in approval while the dialog is up cancels repair.
+    unavailable = true
+    await model.refresh()
+    unavailable = false
+    await model.refresh()
+    await model.updateService(.repair)
+    unavailable = true
+    await model.refresh()
+    model.screenLocked()
+    await model.updateService(.repair)
+    precondition(fixture.replacements == 2)
+  }
+
+  private static func checkMenuQuit() async {
+    let fixture = Fixture()
+    let model = Manager(serviceStatus: { .enabled }, expectedBuild: nil, request: { request, _ in
+      await fixture.send(request)
+    })
+    await model.refresh()
+    fixture.delay = "status"
+    let poll = Task { await model.refresh() }
+    await fixture.waitForRequest()
+    model.pausePolling()
+    fixture.resume(Reply(locked: false, serviceBuild: "old"))
+    await poll.value
+    await model.refresh()
+    let stopped = await model.perform(Request(action: "stop-all"))
+    precondition(!stopped && model.pollingPaused && !model.connected && model.serviceChange == nil)
+    precondition(fixture.actions == ["status", "status"])
+    await model.reconnect()
+    precondition(model.connected && !model.pollingPaused && fixture.actions.count == 3)
   }
 
   private static func checkUpdateAndRetry() async {
@@ -69,7 +215,11 @@ import ServiceManagement
     precondition(fixture.replacements == 2 && !model.needsServiceUpdate)
   }
 
-  static func main() async {
+  static func main() async throws {
+    checkTimeouts()
+    try await checkRegistration()
+    await checkDisconnectedRepair()
+    await checkMenuQuit()
     await checkUpdateAndRetry()
     let runtime = RuntimeInfo(
       id: "active", name: "analytics", kind: "trino", port: 18082, access: "session",
@@ -152,6 +302,6 @@ import ServiceManagement
       }
       precondition(!edited && model.failure == message)
     }
-    print("Manager polling, locking and stale reply handling OK")
+    print("Manager XPC timeouts, service repair, menu quit, polling, locking and stale replies OK")
   }
 }

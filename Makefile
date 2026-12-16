@@ -53,6 +53,8 @@ test: check-generated
 	build/service-tests
 	swiftc -module-cache-path build/ModuleCache -parse-as-library macos/Shared/*.swift macos/App/Manager.swift scripts/ManagerTests.swift -o build/manager-tests
 	build/manager-tests
+	swiftc -module-cache-path build/ModuleCache -parse-as-library macos/Shared/*.swift macos/App/{Manager,GitHubRelease,UpdateInstaller}.swift scripts/UpdateTests.swift -o build/update-tests
+	build/update-tests
 
 isolation:
 	swiftc -module-cache-path build/ModuleCache scripts/Observer.swift -o build/observer-adhoc
@@ -79,5 +81,5 @@ mcp-test: check-generated
 
 ui-test:
 	mkdir -p build
-	swiftc -module-cache-path build/ModuleCache -target "$$(uname -m)-apple-macos13.0" -parse-as-library macos/Shared/*.swift $(filter-out macos/App/KMS.swift,$(wildcard macos/App/*.swift)) scripts/UILayoutTests.swift -o build/layout-tests
+	swiftc -module-cache-path build/ModuleCache -target "$$(uname -m)-apple-macos13.0" -parse-as-library macos/Shared/*.swift macos/Daemon/ServiceMenu.swift $(filter-out macos/App/KMS.swift,$(wildcard macos/App/*.swift)) scripts/UILayoutTests.swift -o build/layout-tests
 	build/layout-tests

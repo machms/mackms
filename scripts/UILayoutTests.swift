@@ -8,10 +8,28 @@ import SwiftUI
     _ = NSApplication.shared
     for language in [AppLanguage.chinese, .english] {
       try await AppLanguage.$current.withValue(language) {
+        checkServiceMenu(language)
         try await checkProxyDraft(language)
         try check(language)
       }
     }
+  }
+
+  private static func checkServiceMenu(_ language: AppLanguage) {
+    var confirmed = false
+    var quits = 0
+    let tray = ServiceMenu(team: "TEST", confirmQuit: { confirmed }) { quits += 1 }
+    let menu = tray.menu
+    let open = menu.indexOfItem(withTitle: language == .chinese ? "打开 MacKMS" : "Open MacKMS")
+    let quit = menu.indexOfItem(
+      withTitle: language == .chinese ? "退出后台服务…" : "Quit Background Service…")
+    precondition(open >= 0 && quit > open)
+    precondition(menu.item(at: open)?.target === tray && menu.item(at: quit)?.target === tray)
+    menu.performActionForItem(at: quit)
+    precondition(quits == 0)
+    confirmed = true
+    menu.performActionForItem(at: quit)
+    precondition(quits == 1)
   }
 
   private static func checkProxyDraft(_ language: AppLanguage) async throws {
@@ -247,6 +265,20 @@ import SwiftUI
       }
       try png.write(to: directory.appendingPathComponent(label + ".png"))
     }
+    let update = UpdateWindow(manager: manager, installed: "0.1.9-beta-dev") {
+      GitHubRelease.Check(
+        version: ReleaseVersion("0.1.10-beta")!, page: GitHubRelease.site,
+        package: GitHubRelease.Package(
+          url: GitHubRelease.site.appendingPathComponent("MacKMS-0.1.10-beta-arm64.dmg"),
+          size: 30_000_000, sha256: nil))
+    }
+    update.start(.check)
+    try render(UpdateView(update: update), "update-available", 488, 275, false)
+    precondition(update.release?.version.label == "0.1.10-beta" && update.operation == nil)
+    let current = UpdateWindow(manager: manager, installed: "0.1.10-beta") { update.release! }
+    current.start(.check)
+    try render(UpdateView(update: current), "update-current", 488, 275, true)
+    precondition(current.release?.version == current.local && current.operation == nil)
     for width: CGFloat in [760, 940, 1280] {
       for dark in [false, true] {
         try render(

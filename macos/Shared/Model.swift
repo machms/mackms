@@ -34,11 +34,13 @@ enum MacKMSVersion {
     return "\(version) (\(build))"
   }()
 
-  static var about: String {
+  static var current: String {
     let info = Bundle.main.infoDictionary ?? [:]
     let number = info["CFBundleShortVersionString"] as? String ?? ""
-    return display(info["MacKMSVersion"] as? String ?? number)
+    return info["MacKMSVersion"] as? String ?? number
   }
+
+  static var about: String { display(current) }
 
   static func display(_ version: String) -> String {
     version.replacingOccurrences(of: "-beta", with: L(" 内测版", " Beta"))
@@ -215,6 +217,12 @@ struct Reply: Codable {
 @objc(KMSAPI) protocol KMSAPI {
   @objc(ping:) func ping(_ reply: @escaping (Bool) -> Void)
   @objc(send:reply:) func send(_ data: Data, reply: @escaping (Data) -> Void)
+}
+
+extension Notification.Name {
+  static func serviceWillQuit(team: String) -> Self {
+    Self("dev.machms.\(team).kmsd.willQuit")
+  }
 }
 
 func requirement(_ team: String, _ identifier: String) -> String {

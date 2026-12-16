@@ -3,6 +3,7 @@ import ServiceManagement
 import SwiftUI
 
 @main struct KMSApp: App {
+  @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
   @StateObject private var model = Manager()
   private static let supportEmail = "help@machms.dev"
 
@@ -38,6 +39,8 @@ import SwiftUI
           }
         }
         CommandGroup(after: .appInfo) {
+          Button(L("检查更新…", "Check for Updates…")) { UpdateWindow.open(manager: model) }
+          Divider()
           Menu(L("命令行工具", "Command Line Tools")) {
             Button(L("复制 mkms 安装命令", "Copy mkms Install Command")) {
               Self.copyCLICommand(uninstall: false)
@@ -92,7 +95,7 @@ private struct Dashboard: View {
   @State private var rename: Summary?
   @State private var diagnostics: RuntimeInfo?
   @State private var pending: Confirmation?
-  @State private var confirmServiceUpdate = false
+  @State private var pendingServiceChange: ServiceChange?
   @State private var copied: String?
   @State private var clearCopy: Task<Void, Never>?
   private var current: Page { page ?? .active }
@@ -100,6 +103,7 @@ private struct Dashboard: View {
   private var serviceLabel: String {
     if model.status == .requiresApproval { return L("等待系统批准", "Awaiting approval") }
     if model.status != .enabled { return L("服务未启用", "Service disabled") }
+    if model.pollingPaused { return L("已暂停连接", "Connection paused") }
     if !model.connected { return L("服务未连接", "Disconnected") }
     return model.locked ? L("已锁定", "Locked") : L("服务在线", "Service online")
   }
@@ -149,7 +153,7 @@ private struct Dashboard: View {
   }
   private func clearDialogs() {
     pending = nil
-    confirmServiceUpdate = false
+    pendingServiceChange = nil
     edit = nil
     connection = nil
     rename = nil
@@ -173,7 +177,7 @@ private struct Dashboard: View {
         }
     } detail: {
       VStack(spacing: 0) {
-        if available && model.needsServiceUpdate {
+        if model.serviceChange == .update {
           HStack {
             Label(
               L("后台服务与当前应用版本不一致，部分代理可能不可用。",
@@ -181,19 +185,9 @@ private struct Dashboard: View {
               systemImage: "exclamationmark.triangle")
               .font(.callout).fixedSize(horizontal: false, vertical: true)
             Spacer()
-            Button(L("更新后台服务", "Update Service")) { confirmServiceUpdate = true }
+            Button(L("更新后台服务", "Update Service")) { pendingServiceChange = .update }
               .disabled(model.busy)
           }.padding(12).background(.orange.opacity(0.1))
-            .alert(L("更新后台服务？", "Update Background Service?"), isPresented: $confirmServiceUpdate) {
-              Button(L("取消", "Cancel"), role: .cancel) {}
-              Button(L("更新并重启", "Update and Restart")) {
-                Task { await model.updateService() }
-              }
-            } message: {
-              Text(L(
-                "将切换到当前应用内的 kmsd，断开所有代理连接并结束会话。已保存的密钥和配置会保留。",
-                "Switching to the bundled kmsd disconnects proxies and ends sessions. Saved secrets and settings are kept."))
-            }
         }
         if current == .secrets {
           Picker(L("密钥", "Secrets"), selection: $showProfiles) {
@@ -217,12 +211,7 @@ private struct Dashboard: View {
             L("启用后台服务", "Enable Background Service")
           ) { model.enable() }
         } else if !model.connected {
-          placeholder(
-            pageAction, L("暂时无法连接本机 MacKMS 服务。", "Could not connect to the local MacKMS service."),
-            L("重新连接", "Reconnect")
-          ) {
-            Task { await model.refresh() }
-          }
+          disconnected
         } else if model.locked {
           VStack(spacing: 12) {
             Image(systemName: "lock").font(.system(size: 36)).foregroundStyle(.secondary)
@@ -282,6 +271,12 @@ private struct Dashboard: View {
     .frame(minWidth: 760, minHeight: 450)
     .onChange(of: page) { _ in search = "" }
     .onChange(of: model.locked) { if $0 { clearDialogs() } }
+    .onChange(of: model.serviceChange) { if $0 != pendingServiceChange { pendingServiceChange = nil } }
+    .onReceive(
+      DistributedNotificationCenter.default().publisher(for: .serviceWillQuit(team: model.team))
+    ) { _ in
+      model.pausePolling()
+    }
     .onReceive(
       DistributedNotificationCenter.default().publisher(
         for: Notification.Name("com.apple.screenIsLocked"))
@@ -300,6 +295,24 @@ private struct Dashboard: View {
     }
     .sheet(item: $diagnostics) {
       DebugLogSheet(proxy: $0).id($0.id).environmentObject(model)
+    }
+    .alert(
+      pendingServiceChange == .repair
+        ? L("修复后台服务？", "Repair Background Service?")
+        : L("更新后台服务？", "Update Background Service?"),
+      isPresented: Binding(
+        get: { pendingServiceChange != nil }, set: { if !$0 { pendingServiceChange = nil } }),
+      presenting: pendingServiceChange
+    ) { change in
+      Button(L("取消", "Cancel"), role: .cancel) {}
+      Button(
+        change == .repair ? L("修复并重启", "Repair and Restart") : L("更新并重启", "Update and Restart"),
+        role: .destructive
+      ) { Task { await model.updateService(change) } }
+    } message: { _ in
+      Text(L(
+        "将重新注册当前应用内的后台服务，断开所有代理连接并结束会话。已保存的密钥和配置会保留。",
+        "Registering the bundled service again disconnects all proxies and ends sessions. Saved secrets and settings are kept."))
     }
     .alert(
       pending?.title ?? "",
@@ -324,10 +337,43 @@ private struct Dashboard: View {
       Text(model.failure ?? "")
     }
     .task {
+      await model.resumeAfterUpdate()
       while !Task.isCancelled {
         await model.refresh()
         try? await Task.sleep(nanoseconds: 2_000_000_000)
       }
+    }
+  }
+  @ViewBuilder private var disconnected: some View {
+    if model.pollingPaused {
+      placeholder(
+        L("已暂停自动连接", "Automatic connection paused"),
+        L("重新连接时会按需启动后台服务。", "Reconnecting starts the background service if needed."),
+        L("重新连接", "Reconnect")
+      ) { Task { await model.reconnect() } }
+    } else if let error = model.connectionError {
+      VStack(spacing: 12) {
+        Image(systemName: "exclamationmark.triangle").font(.system(size: 32)).foregroundStyle(.secondary)
+        Text(L("服务未连接", "Disconnected")).font(.title2.bold())
+        Text(error).foregroundStyle(.secondary)
+        if model.serviceChange == .repair {
+          Text(L(
+            "如果更新应用后仍无法连接，可以修复后台服务。",
+            "If you still can’t connect after updating MacKMS, repair the background service."))
+        }
+        HStack {
+          Button(L("重新连接", "Reconnect")) { Task { await model.reconnect() } }
+            .buttonStyle(.borderedProminent)
+          if model.serviceChange == .repair {
+            Button(L("修复后台服务…", "Repair Service…")) { pendingServiceChange = .repair }
+          }
+        }.disabled(model.busy)
+      }
+      .multilineTextAlignment(.center).padding()
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    } else {
+      ProgressView(L("正在连接后台服务…", "Connecting to the background service…"))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
   }
   private func add() {

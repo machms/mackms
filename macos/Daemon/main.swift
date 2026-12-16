@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import Security
 
 guard let task = SecTaskCreateFromSelf(nil),
@@ -23,15 +23,27 @@ if CommandLine.arguments == [CommandLine.arguments[0], "--check-isolation"] {
 }
 
 signal(SIGPIPE, SIG_IGN)
+let application = NSApplication.shared
+application.setActivationPolicy(.accessory)
 let service = Service(
   vault: Vault(group: group, service: bundle + ".profiles"), proxies: Proxies(team: team))
 let agent = Agent(team: team, bundle: bundle, service: service)
-signal(SIGTERM, SIG_IGN)
-let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-termination.setEventHandler {
+func shutdown() -> Never {
   service.lock()
   exit(0)
 }
+signal(SIGTERM, SIG_IGN)
+let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+termination.setEventHandler { shutdown() }
 termination.resume()
 agent.start()
-RunLoop.main.run()
+MainActor.assumeIsolated {
+  let serviceMenu = ServiceMenu(team: team) {
+    // Only an explicit quit pauses the GUI. An upgrade sends SIGTERM instead.
+    DistributedNotificationCenter.default().postNotificationName(
+      .serviceWillQuit(team: team), object: nil, userInfo: nil, deliverImmediately: true)
+    shutdown()
+  }
+  serviceMenu.show()
+  withExtendedLifetime(serviceMenu) { application.run() }
+}
