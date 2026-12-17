@@ -53,7 +53,7 @@ test: check-generated
 	build/service-tests
 	swiftc -module-cache-path build/ModuleCache -parse-as-library macos/Shared/*.swift macos/App/Manager.swift scripts/ManagerTests.swift -o build/manager-tests
 	build/manager-tests
-	swiftc -module-cache-path build/ModuleCache -parse-as-library macos/Shared/*.swift macos/App/{Manager,GitHubRelease,UpdateInstaller}.swift scripts/UpdateTests.swift -o build/update-tests
+	swiftc -module-cache-path build/ModuleCache -parse-as-library macos/Shared/*.swift macos/App/{Manager,UpdateFeed,UpdateManifest,UpdateInstaller}.swift scripts/UpdateTests.swift -o build/update-tests
 	build/update-tests
 
 isolation:

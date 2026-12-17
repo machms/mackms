@@ -42,7 +42,8 @@ enum UpdateInstaller {
     }
   }
 
-  static func validateBundle(_ app: URL, team: String, version: ReleaseVersion) throws {
+  static func validateBundle(_ app: URL, team: String, release: UpdateRelease) throws {
+    let version = release.version
     let helpers = app.appendingPathComponent("Contents/Helpers")
     guard app.resolvingSymlinksInPath().path == app.path else { throw invalidBundle }
     try verifySignature(app, team: team, role: "gui")
@@ -55,17 +56,12 @@ enum UpdateInstaller {
       info["CFBundleShortVersionString"] as? String == version.numeric,
       let daemon = Bundle(url: helpers.appendingPathComponent("kmsd.app")),
       daemon.infoDictionary?["CFBundleShortVersionString"] as? String == version.numeric,
-      let build = info["CFBundleVersion"] as? String, daemon.infoDictionary?["CFBundleVersion"] as? String == build,
+      info["CFBundleVersion"] as? String == String(release.build),
+      daemon.infoDictionary?["CFBundleVersion"] as? String == String(release.build),
+      info["LSMinimumSystemVersion"] as? String == release.minimumMacOS, release.supports(),
       let archs = bundle.executableArchitectures,
-      archs.contains(NSNumber(value: GitHubRelease.architecture == "arm64" ? CPU_TYPE_ARM64 : CPU_TYPE_X86_64))
+      archs.contains(NSNumber(value: UpdateFeed.architecture == "arm64" ? CPU_TYPE_ARM64 : CPU_TYPE_X86_64))
     else { throw invalidBundle }
-    if let minimum = info["LSMinimumSystemVersion"] as? String {
-      let system = ProcessInfo.processInfo.operatingSystemVersion
-      let current = "\(system.majorVersion).\(system.minorVersion).\(system.patchVersion)"
-      guard current.compare(minimum, options: .numeric) != .orderedAscending else {
-        throw Failure(L("此版本需要 macOS \(minimum) 或更高版本。", "This update requires macOS \(minimum) or later."))
-      }
-    }
   }
 
   private static var invalidBundle: Failure {
@@ -75,8 +71,10 @@ enum UpdateInstaller {
   // Copy the complete bundle to the destination volume before touching the
   // installed app or stopping any proxies. Never run anything from the image.
   static func stage(
-    image: URL, folder: URL, version: ReleaseVersion, team: String
+    image: URL, folder: URL, release: UpdateRelease, team: String
   ) throws -> URL {
+    guard let package = release.package, release.supports() else { throw invalidBundle }
+    try UpdateFeed.verify(image, bytes: package.size, digest: package.sha256)
     try verifySignature(image, team: team, role: "gui.dmg")
     let fm = FileManager.default
     let mount = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -94,7 +92,7 @@ enum UpdateInstaller {
       throw error
     }
     try run("/usr/bin/hdiutil", ["detach", mount.path])
-    try validateBundle(staged, team: team, version: version)
+    try validateBundle(staged, team: team, release: release)
     return staged
   }
 
@@ -126,11 +124,12 @@ enum UpdateInstaller {
   }
 
   @MainActor static func install(
-    image: URL, release: GitHubRelease.Check, manager: Manager
+    image: URL, release: UpdateRelease, manager: Manager
   ) async throws {
     let app = Bundle.main.bundleURL
     guard canInstall(at: app), let local = ReleaseVersion(MacKMSVersion.current, local: true),
-      release.version > local, try await GitHubRelease.check() == release
+      release.version > local, release.supports(), release.package != nil,
+      try await UpdateFeed.check(.installation) == release
     else { throw Failure(L("可用版本或安装位置已改变，请重新检查更新。", "The release or install location changed. Check for updates again.")) }
     let fm = FileManager.default
     func installedFileNumber() throws -> NSNumber {
@@ -145,7 +144,7 @@ enum UpdateInstaller {
     defer { if !keepBackup { try? fm.removeItem(at: folder) } }
     let team = manager.team
     let staged = try await Task.detached {
-      try stage(image: image, folder: folder, version: release.version, team: team)
+      try stage(image: image, folder: folder, release: release, team: team)
     }.value
     try Task.checkCancellation()
     let info = try Data(contentsOf: app.appendingPathComponent("Contents/Info.plist"))

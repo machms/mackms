@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
   }
 }
 
-// A single, non-restorable window. No GitHub request is made at app launch.
+// A single, non-restorable window. Only explicit user actions start a check.
 @MainActor final class UpdateWindow: NSObject, ObservableObject, NSWindowDelegate {
   enum Operation { case check, download, install }
   private static var current: UpdateWindow?
@@ -17,17 +17,17 @@ import UniformTypeIdentifiers
   private var task: Task<Void, Never>?
   private let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   private let manager: Manager
-  private let check: () async throws -> GitHubRelease.Check
+  private let check: () async throws -> UpdateRelease
   let installed: String
   let local: ReleaseVersion?
   @Published private(set) var operation: Operation?
-  @Published private(set) var release: GitHubRelease.Check?
+  @Published private(set) var release: UpdateRelease?
   @Published private(set) var image: URL?
   @Published private(set) var errorMessage: String?
 
   init(
     manager: Manager, installed: String = MacKMSVersion.current,
-    check: @escaping () async throws -> GitHubRelease.Check = GitHubRelease.check
+    check: @escaping () async throws -> UpdateRelease = { try await UpdateFeed.check(.manual) }
   ) {
     self.manager = manager
     self.installed = installed
@@ -75,16 +75,17 @@ import UniformTypeIdentifiers
         task = nil
       }
       do {
+        try Task.checkCancellation()
         guard let local else { throw Failure(L("无法识别本机版本。", "Unrecognized local version.")) }
         switch next {
         case .check:
           release = nil
           release = try await check()
         case .download:
-          guard let release, release.version > local, let package = release.package else { return }
+          guard let release, release.version > local, release.supports(), let package = release.package else { return }
           try FileManager.default.createDirectory(
             at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-          image = try await GitHubRelease.download(package, to: directory, team: manager.team)
+          image = try await UpdateFeed.download(package, to: directory, team: manager.team)
         case .install:
           guard let release, let image, release.version > local else { return }
           try await UpdateInstaller.install(image: image, release: release, manager: manager)
@@ -94,6 +95,12 @@ import UniformTypeIdentifiers
         }
       } catch {
         if Task.isCancelled { return }
+        if next == .install {
+          // A pause, changed manifest or invalid image invalidates the saved selection.
+          image = nil
+          release = nil
+          try? FileManager.default.removeItem(at: directory)
+        }
         errorMessage = (error as? Failure)?.message ?? L(
           "更新失败，请检查网络和磁盘空间后重试。", "Check your connection and available disk space, then try again.")
       }
@@ -131,7 +138,7 @@ struct UpdateView: View {
         Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 60, height: 60)
         VStack(alignment: .leading, spacing: 5) {
           Text("MacKMS").font(.title2.bold())
-          Text(L("本机版本", "Installed") + "  " + update.installed + "  ·  " + GitHubRelease.architecture)
+          Text(L("本机版本", "Installed") + "  " + update.installed + "  ·  " + UpdateFeed.architecture)
             .foregroundStyle(.secondary)
         }
       }
@@ -141,7 +148,7 @@ struct UpdateView: View {
           HStack(spacing: 10) {
             ProgressView().controlSize(.small)
             switch operation {
-            case .check: Text(L("正在检查 GitHub 最新版本…", "Checking GitHub for updates…"))
+            case .check: Text(L("正在检查更新…", "Checking for updates…"))
             case .download: Text(L("正在下载并验证安装包…", "Downloading and verifying the installer…"))
             case .install: Text(L("正在验证并安装更新，请勿退出…", "Verifying and installing. Keep MacKMS open…"))
             }
@@ -156,26 +163,32 @@ struct UpdateView: View {
                   "Save the DMG, quit MacKMS and its background service, then drag the new app to Applications."))
           } else if release.version > local {
             Text(L("有新版本 \(label)", "MacKMS \(label) is available")).font(.headline)
-            if let package = release.package {
+            if !release.supports() {
+              Text(L("此版本需要 macOS \(release.minimumMacOS) 或更高版本。",
+                     "This update requires macOS \(release.minimumMacOS) or later."))
+            } else if let package = release.package {
               Text(package.name + "  ·  " + ByteCountFormatter.string(fromByteCount: package.size, countStyle: .file))
                 .foregroundStyle(.secondary)
             } else {
-              Text(L("此版本没有适用于本机且可验证的 DMG。", "No verifiable DMG is available for this Mac."))
+              Text(L("此版本没有适用于 \(UpdateFeed.architecture) 的安装包。",
+                     "No installer is available for \(UpdateFeed.architecture)."))
             }
           } else {
             Text(release.version == local
               ? L("已是最新版本", "MacKMS is up to date")
               : L("本机版本高于当前发布版本", "This Mac has a newer version")).font(.headline)
-            Text("GitHub Latest  ·  " + label).foregroundStyle(.secondary)
+            Text(L("当前发布版本", "Latest release") + "  " + label).foregroundStyle(.secondary)
           }
         }
         if let error = update.errorMessage {
           Text(error).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
         }
       }.frame(maxWidth: .infinity, minHeight: 74, alignment: .leading)
+      Text(L("手动检查更新会发起请求获取最新版本。", "A manual check sends a request for the latest version."))
+        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       HStack {
         Link(L("查看发布说明", "Release Notes"),
-          destination: update.release?.page ?? GitHubRelease.site.appendingPathComponent("latest"))
+          destination: update.release?.page ?? UpdateFeed.releases.appendingPathComponent("latest"))
         Spacer()
         if update.operation == nil {
           if update.image != nil {
@@ -185,9 +198,13 @@ struct UpdateView: View {
                 .buttonStyle(.borderedProminent)
             }
           } else if let release = update.release, let local = update.local,
-            release.version > local && release.package != nil
+            release.version > local && release.supports() && release.package != nil
           {
-            Button(L("稍后", "Later")) { update.close() }
+            if update.errorMessage == nil {
+              Button(L("稍后", "Later")) { update.close() }
+            } else {
+              Button(L("重新检查", "Check Again")) { update.start(.check) }
+            }
             Button(L("下载更新", "Download Update")) { update.start(.download) }
               .buttonStyle(.borderedProminent)
           } else {

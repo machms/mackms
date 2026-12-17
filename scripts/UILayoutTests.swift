@@ -423,20 +423,31 @@ import SwiftUI
       }
       try png.write(to: directory.appendingPathComponent(label + ".png"))
     }
-    let update = UpdateWindow(manager: manager, installed: "0.1.9-beta-dev") {
-      GitHubRelease.Check(
-        version: ReleaseVersion("0.1.10-beta")!, page: GitHubRelease.site,
-        package: GitHubRelease.Package(
-          url: GitHubRelease.site.appendingPathComponent("MacKMS-0.1.10-beta-arm64.dmg"),
-          size: 30_000_000, sha256: nil))
+    func exampleUpdate(minimum: String = "13.0") -> UpdateRelease {
+      UpdateRelease(
+        version: ReleaseVersion("0.1.10-beta")!, tag: "v0.1.10-beta", build: 11, minimumMacOS: minimum,
+        package: UpdateRelease.Package(
+          url: UpdateFeed.base.appendingPathComponent("releases/v0.1.10-beta/MacKMS-0.1.10-beta-arm64.dmg"),
+          size: 30_000_000, sha256: String(repeating: "a", count: 64)))
     }
+    let update = UpdateWindow(manager: manager, installed: "0.1.9-beta-dev") { exampleUpdate() }
     update.start(.check)
-    try render(UpdateView(update: update), "update-available", 488, 275, false)
+    try render(UpdateView(update: update), "update-available", 488, 310, false)
     precondition(update.release?.version.label == "0.1.10-beta" && update.operation == nil)
     let current = UpdateWindow(manager: manager, installed: "0.1.10-beta") { update.release! }
     current.start(.check)
-    try render(UpdateView(update: current), "update-current", 488, 275, true)
+    try render(UpdateView(update: current), "update-current", 488, 310, true)
     precondition(current.release?.version == current.local && current.operation == nil)
+    let unsupported = UpdateWindow(manager: manager, installed: "0.1.9-beta") { exampleUpdate(minimum: "99.0") }
+    unsupported.start(.check)
+    try render(UpdateView(update: unsupported), "update-unsupported", 488, 310, false)
+    precondition(unsupported.release?.supports() == false && unsupported.operation == nil)
+    let paused = UpdateWindow(manager: manager, installed: "0.1.9-beta") {
+      throw Failure(L("更新已暂停，请稍后重试。", "Updates are paused. Try again later."))
+    }
+    paused.start(.check)
+    try render(UpdateView(update: paused), "update-paused", 488, 310, true)
+    precondition(paused.release == nil && paused.errorMessage != nil && paused.operation == nil)
     // The HTTP editor polls for status. Isolate it from dashboard fixtures.
     let httpModel = Manager(serviceStatus: { .enabled }, expectedBuild: nil, request: { _, _ in
       Reply(profiles: profiles, locked: false, environments: [env])

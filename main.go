@@ -17,7 +17,7 @@ import (
 	"github.com/machms/mackms/internal/locale"
 )
 
-var buildVersion = "0.1.11-beta-dev"
+var buildVersion = "0.1.12-beta-dev"
 
 const help = `mkms · MacKMS 本地凭据管理
 

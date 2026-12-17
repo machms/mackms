@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import ServiceManagement
 
@@ -17,7 +18,6 @@ private final class TestAgent: AgentRegistration {
 
 @main @MainActor struct UpdateTests {
   private static func checkVersions() throws {
-    precondition(GitHubRelease.latest.absoluteString == "https://api.github.com/repos/machms/mackms/releases/latest")
     let installed = ReleaseVersion("0.1.9-beta-dev", local: true)!
     precondition(ReleaseVersion("0.1.6-beta")! < installed)
     precondition(ReleaseVersion("0.1.9-beta") == installed)
@@ -27,52 +27,173 @@ private final class TestAgent: AgentRegistration {
     for text in ["1.2", "-1.0.0", "01.0.2", "1.2.0-beta-dev", "2.1.0/other", "1.2.3\n"] {
       precondition(ReleaseVersion(text) == nil)
     }
+  }
 
-    let tag = "v0.1.10-beta"
-    let name = "MacKMS-0.1.10-beta-arm64.dmg"
-    let host = "https://github.com/machms/mackms/releases/download/\(tag)/"
+  private static func checkRequests() {
+    let system = OperatingSystemVersion(majorVersion: 15, minorVersion: 4, patchVersion: 0)
+    let manual = UpdateFeed.manifestRequest(.manual, version: "0.1.9-beta-dev", system: system)
+    let recheck = UpdateFeed.manifestRequest(.installation)
+    let download = ReleaseTransfer.request(UpdateFeed.base.appendingPathComponent("releases/example.dmg"))
+    precondition(manual.url?.absoluteString == "https://updates.machms.dev/mackms/v1/latest.json")
+    precondition(recheck.url == manual.url)
+    for request in [manual, recheck, download] {
+      precondition(request.httpMethod == "GET" && request.httpBody == nil && !request.httpShouldHandleCookies)
+      precondition(request.value(forHTTPHeaderField: "User-Agent") == "MacKMS-Updater")
+      precondition(request.value(forHTTPHeaderField: "Authorization") == nil)
+    }
+    for (header, expected) in [
+      ("X-MacKMS-Version", "0.1.9-beta-dev"), ("X-MacKMS-OS-Version", "15.4.0"),
+      ("X-MacKMS-Arch", UpdateFeed.architecture),
+    ] {
+      precondition(manual.value(forHTTPHeaderField: header) == expected)
+      precondition(recheck.value(forHTTPHeaderField: header) == nil)
+      precondition(download.value(forHTTPHeaderField: header) == nil)
+    }
+  }
+
+  private static func rejects<T>(_ operation: @autoclosure () throws -> T, line: UInt = #line) {
+    do {
+      _ = try operation()
+      preconditionFailure("accepted invalid update at line \(line)")
+    } catch is Failure {} catch { preconditionFailure("unexpected error at line \(line): \(error)") }
+  }
+
+  private static func checkManifests(_ root: URL) throws {
+    let key = Curve25519.Signing.PrivateKey()
+    func encode(_ data: Data) -> String {
+      data.base64EncodedString().replacingOccurrences(of: "=", with: "")
+        .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+    }
+    let keys = ["test": encode(key.publicKey.rawRepresentation)]
+    let now = ISO8601DateFormatter().date(from: "2026-01-02T00:00:00Z")!
+    let header = #"{"alg":"Ed25519","kid":"test","typ":"mackms-update+jws"}"#
+    let unknown = header.replacingOccurrences(of: "test", with: "unknown")
     let digest = String(repeating: "a", count: 64)
-    func asset(_ file: String) -> [String: Any] {
-      ["name": file, "size": 99, "digest": "sha256:" + digest, "state": "uploaded",
-       "browser_download_url": host + file]
+    func asset(_ arch: String) -> String {
+      #"{"arch":"\#(arch)","size":99,"sha256":"\#(digest)"}"#
     }
-    func parse(_ assets: [[String: Any]], _ changes: [String: Any] = [:]) throws -> GitHubRelease.Check {
-      var release: [String: Any] = ["tag_name": tag, "draft": false, "prerelease": false, "assets": assets]
-      release.merge(changes) { _, new in new }
-      return try GitHubRelease.parse(JSONSerialization.data(withJSONObject: release), architecture: "arm64")
+    let arm = asset("arm64")
+    let payload = #"""
+      {"schema":1,"product":"mackms","channel":"latest","serial":1,"state":"active",
+       "issued_at":"2026-01-01T00:00:00Z","expires_at":"2026-01-31T00:00:00Z",
+       "release":{"version":"0.1.10-beta","tag":"v0.1.10-beta","build":11,
+       "minimum_macos":"13.2.1","assets":[\#(arm)]}}
+      """#
+
+    func sign(_ body: String, headers: [String]? = nil) throws -> String {
+      let content = encode(Data(body.utf8))
+      let signatures = try (headers ?? [header]).map { value in
+        let protected = encode(Data(value.utf8))
+        let signature = try key.signature(for: Data("\(protected).\(content)".utf8))
+        return #"{"protected":"\#(protected)","signature":"\#(encode(signature))"}"#
+      }.joined(separator: ",")
+      return #"{"code":0,"message":"success","data":{"payload":"\#(content)","signatures":[\#(signatures)]}}"#
     }
-    let good = asset(name)
-    let latest = try parse([good])
-    precondition(latest.version > installed && latest.package?.name == name)
-    precondition(latest.package?.sha256 == digest && latest.package?.url.absoluteString == host + name)
-    for changes in [["draft": true], ["prerelease": true], ["tag_name": "v1.0.0-dev"]] as [[String: Any]] {
-      precondition((try? parse([good], changes)) == nil)
+    func verify(_ text: String, arch: String = "arm64") throws -> UpdateManifest {
+      try UpdateManifest.verify(Data(text.utf8), now: now, architecture: arch, keys: keys)
     }
-    for changes in [
-      ["browser_download_url": "https://example.com/" + name], ["state": "pending"],
-      ["digest": "sha256:bad"], ["size": -1], ["size": 999_999_999],
-    ] as [[String: Any]] {
-      let check = try parse([good.merging(changes) { _, other in other }])
-      precondition(check.package == nil)
+    func release(_ body: String, arch: String = "arm64") throws -> UpdateRelease {
+      try verify(sign(body), arch: arch).accept(in: root.appendingPathComponent(UUID().uuidString))
     }
-    let ignored = try parse(["x86_64", "dev-arm64", "preview-arm64"].map {
-      asset("MacKMS-0.1.10-beta-\($0).dmg")
-    })
-    precondition(ignored.package == nil)
-    var legacy = good
-    legacy["digest"] = nil
-    let missing = try parse([legacy])
-    let sidecar = try parse([legacy, asset(name + ".sha256")])
-    precondition(missing.package == nil && sidecar.package?.name == name)
+    let envelope = try sign(payload)
+    let directory = root.appendingPathComponent("record")
+    let first = try verify(envelope)
+    let latest = try first.accept(in: directory)
+    let repeated = try verify(sign(payload, headers: [unknown, header])).accept(in: directory)
+    precondition(repeated == latest && latest.version == ReleaseVersion("0.1.10-beta")!)
+    precondition(latest.build == 11 && latest.package?.sha256 == digest && latest.package?.size == 99)
+    precondition(latest.package?.url.absoluteString ==
+      "https://updates.machms.dev/mackms/releases/v0.1.10-beta/MacKMS-0.1.10-beta-arm64.dmg")
+    precondition(latest.page.absoluteString == "https://github.com/machms/mackms/releases/tag/v0.1.10-beta")
+    precondition(!latest.supports(.init(majorVersion: 13, minorVersion: 2, patchVersion: 0)))
+    precondition(latest.supports(.init(majorVersion: 13, minorVersion: 2, patchVersion: 1)))
+    precondition(latest.supports(.init(majorVersion: 13, minorVersion: 10, patchVersion: 0)))
+    let other = try release(payload, arch: "x86_64")
+    precondition(other.package == nil)
+    let universal = [asset("x86_64-arm64"), asset("arm64-x86_64"), arm].joined(separator: ",")
+    let multi = payload.replacingOccurrences(of: arm, with: universal)
+    let native = try release(multi)
+    let fallback = try release(multi, arch: "x86_64")
+    precondition(native == latest && fallback.package?.name == "MacKMS-0.1.10-beta-arm64-x86_64.dmg")
+    for (old, new) in [
+      ("v0.1.10-beta", "0.1.10-beta"), ("13.2.1", "13.2"), ("99", "100"), (digest, String(repeating: "b", count: 64)),
+      (#""build":11"#, #""build":12"#), (arm, asset("arm64-x86_64")),
+    ] {
+      let changed = try release(payload.replacingOccurrences(of: old, with: new))
+      precondition(changed != latest)
+    }
+
+    // Sign with an ephemeral key. Production pins must never accept test keys.
+    rejects(try UpdateManifest.verify(Data(envelope.utf8), now: now))
+    rejects(try verify(sign(payload, headers: [])))
+    rejects(try verify(sign(payload, headers: [unknown])))
+    rejects(try verify(sign(payload, headers: [header, header, header])))
+    for bad in [
+      header.replacingOccurrences(of: "Ed25519", with: "EdDSA"),
+      header.replacingOccurrences(of: "mackms-update+jws", with: "other"),
+      header.replacingOccurrences(of: "{", with: #"{"kid":"test","#),
+      header.replacingOccurrences(of: "{", with: #"{"jku":"https://example.com","#),
+    ] {
+      rejects(try verify(sign(payload, headers: [header, bad])))
+    }
+    for (old, new) in [
+      (#""code":0"#, #""code":0,"c\u006fde":0"#), (#""code":0"#, #""code":false"#),
+      ("success", "failure"), (#""signature":"#, #""header":{},"signature":"#),
+      (#""protected":""#, #""protected":"="#), (#""signature":""#, #""signature":"!"#),
+      (encode(Data(payload.utf8)), encode(Data((payload + " ").utf8))),
+    ] {
+      let invalid = envelope.replacingOccurrences(of: old, with: new)
+      precondition(invalid != envelope)
+      rejects(try verify(invalid))
+    }
+    rejects(try verify(#"{"code":1001,"message":"unavailable","data":null}"#))
+    rejects(try verify("<html>challenge</html>"))
+    rejects(try verify(envelope + String(repeating: " ", count: UpdateManifest.limit)))
+    for (old, new) in [
+      (#""schema":1"#, #""schema":2"#), ("mackms", "other"), ("latest", "test"),
+      (#""serial":1"#, #""serial":0"#), (#""serial":1"#, #""serial":1,"serial":1"#),
+      ("active", "paused"), ("active", "unknown"), ("v0.1.10-beta", "../bad"),
+      ("0.1.10-beta", "0.1.10-beta-dev"), ("13.2.1", "13"), ("13.2.1", "13.01"),
+      ("2026-01-01T00:00:00Z", "2026-01-02T00:05:01Z"),
+      ("2026-01-31T00:00:00Z", "2026-01-02T00:00:00Z"),
+      ("2026-01-31T00:00:00Z", "2026-01-31T00:00:01Z"),
+      ("2026-01-31T00:00:00Z", "2026-01-31T00:00:00+00:00"),
+      (#""build":11"#, #""build":0"#), ("99", "1.0"), ("99", "1e2"), ("99", "true"),
+      ("99", "536870913"), ("99", "-1"), ("99", "0"), ("99", "9223372036854775808"),
+      (arm, ""), (arm, arm + "," + arm), (arm, arm + "," + asset("other")), (digest, digest.uppercased()),
+      (#""arch":"#, #""url":"https://example.com","arch":"#),
+    ] {
+      let invalid = payload.replacingOccurrences(of: old, with: new)
+      precondition(invalid != payload)
+      rejects(try verify(sign(invalid)))
+    }
+
+    // Signatures and issuance metadata can change without invalidating the selected package.
+    rejects(try verify(sign(payload + " ")).accept(in: directory))
+    let renewed = payload.replacingOccurrences(of: #""serial":1"#, with: #""serial":2"#)
+    let renewal = try verify(sign(renewed)).accept(in: directory)
+    precondition(renewal == latest)
+    rejects(try first.accept(in: directory))
+    let pause = #"""
+      {"schema":1,"product":"mackms","channel":"latest","serial":3,"state":"paused",
+       "issued_at":"2026-01-01T00:00:00Z","expires_at":"2026-01-31T00:00:00Z","release":null}
+      """#
+    rejects(try verify(sign(pause.replacingOccurrences(of: #","release":null"#, with: ""))))
+    let paused = try verify(sign(pause))
+    rejects(try paused.accept(in: directory))
+    rejects(try verify(sign(renewed)).accept(in: directory))
+    let resumed = payload.replacingOccurrences(of: #""serial":1"#, with: #""serial":4"#)
+    let result = try verify(sign(resumed)).accept(in: directory)
+    precondition(result == latest)
   }
 
   private static func checkFiles(_ root: URL) async throws {
     let file = root.appendingPathComponent("test.dmg")
     try Data("abc".utf8).write(to: file)
     let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    try GitHubRelease.verify(file, bytes: 3, digest: digest)
-    precondition((try? GitHubRelease.verify(file, bytes: 2, digest: digest)) == nil)
-    precondition((try? GitHubRelease.verify(file, bytes: 3, digest: "different")) == nil)
+    try UpdateFeed.verify(file, bytes: 3, digest: digest)
+    precondition((try? UpdateFeed.verify(file, bytes: 2, digest: digest)) == nil)
+    precondition((try? UpdateFeed.verify(file, bytes: 3, digest: "different")) == nil)
     precondition((try? UpdateInstaller.verifySignature(file, team: "TEST123456", role: "gui.dmg")) == nil)
     let app = root.appendingPathComponent("MacKMS.app")
     let staged = root.appendingPathComponent("staged.app")
@@ -139,8 +260,10 @@ private final class TestAgent: AgentRegistration {
     try fm.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? fm.removeItem(at: root) }
     try checkVersions()
+    checkRequests()
+    try checkManifests(root)
     try await checkFiles(root)
     try await checkService()
-    print("GitHub Latest, version checks, package validation, atomic swap, rollback and service handoff OK")
+    print("Signed updates, request privacy, rollback protection, version checks, package validation, atomic swap, rollback and service handoff OK")
   }
 }
