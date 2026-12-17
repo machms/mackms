@@ -34,7 +34,7 @@ private final class TestAgent: AgentRegistration {
     let manual = UpdateFeed.manifestRequest(.manual, version: "0.1.9-beta-dev", system: system)
     let recheck = UpdateFeed.manifestRequest(.installation)
     let download = ReleaseTransfer.request(UpdateFeed.base.appendingPathComponent("releases/example.dmg"))
-    precondition(manual.url?.absoluteString == "https://updates.machms.dev/mackms/v1/latest.json")
+    precondition(manual.url?.absoluteString == "https://updates.machms.dev/mackms/v1/latest.json?schema=2")
     precondition(recheck.url == manual.url)
     for request in [manual, recheck, download] {
       precondition(request.httpMethod == "GET" && request.httpBody == nil && !request.httpShouldHandleCookies)
@@ -74,8 +74,8 @@ private final class TestAgent: AgentRegistration {
     }
     let arm = asset("arm64")
     let payload = #"""
-      {"schema":1,"product":"mackms","channel":"latest","serial":1,"state":"active",
-       "issued_at":"2026-01-01T00:00:00Z","expires_at":"2026-01-31T00:00:00Z",
+      {"schema":2,"product":"mackms","channel":"latest","serial":2,"state":"active",
+       "issued_at":"2026-01-01T00:00:00Z",
        "release":{"version":"0.1.10-beta","tag":"v0.1.10-beta","build":11,
        "minimum_macos":"13.2.1","assets":[\#(arm)]}}
       """#
@@ -89,16 +89,27 @@ private final class TestAgent: AgentRegistration {
       }.joined(separator: ",")
       return #"{"code":0,"message":"success","data":{"payload":"\#(content)","signatures":[\#(signatures)]}}"#
     }
-    func verify(_ text: String, arch: String = "arm64") throws -> UpdateManifest {
-      try UpdateManifest.verify(Data(text.utf8), now: now, architecture: arch, keys: keys)
+    func verify(_ text: String, arch: String = "arm64", at date: Date? = nil) throws -> UpdateManifest {
+      try UpdateManifest.verify(Data(text.utf8), now: date ?? now, architecture: arch, keys: keys)
     }
     func release(_ body: String, arch: String = "arm64") throws -> UpdateRelease {
       try verify(sign(body), arch: arch).accept(in: root.appendingPathComponent(UUID().uuidString))
     }
     let envelope = try sign(payload)
     let directory = root.appendingPathComponent("record")
+    let yearsLater = now.addingTimeInterval(10 * 365 * 86400)
+    let legacy = payload.replacingOccurrences(of: #""schema":2"#, with: #""schema":1,"expires_at":"2026-01-31T00:00:00Z""#)
+      .replacingOccurrences(of: #""serial":2"#, with: #""serial":1"#)
+    let prior = try verify(sign(legacy)).accept(in: directory)
+    rejects(try verify(sign(legacy), at: yearsLater))
+    for end in ["2026-01-02T00:00:00Z", "2026-01-31T00:00:01Z", "2026-01-31T00:00:00+00:00"] {
+      rejects(try verify(sign(legacy.replacingOccurrences(of: "2026-01-31T00:00:00Z", with: end))))
+    }
     let first = try verify(envelope)
     let latest = try first.accept(in: directory)
+    let longLived = try verify(envelope, at: yearsLater).accept(in: directory)
+    precondition(prior == latest && longLived == latest)
+    rejects(try verify(sign(legacy)).accept(in: directory))
     let repeated = try verify(sign(payload, headers: [unknown, header])).accept(in: directory)
     precondition(repeated == latest && latest.version == ReleaseVersion("0.1.10-beta")!)
     precondition(latest.build == 11 && latest.package?.sha256 == digest && latest.package?.size == 99)
@@ -150,14 +161,15 @@ private final class TestAgent: AgentRegistration {
     rejects(try verify("<html>challenge</html>"))
     rejects(try verify(envelope + String(repeating: " ", count: UpdateManifest.limit)))
     for (old, new) in [
-      (#""schema":1"#, #""schema":2"#), ("mackms", "other"), ("latest", "test"),
-      (#""serial":1"#, #""serial":0"#), (#""serial":1"#, #""serial":1,"serial":1"#),
+      (#""schema":2"#, #""schema":1"#), (#""schema":2"#, #""schema":3"#),
+      (#""schema":2"#, #""schema":2,"expires_at":null"#),
+      (#""schema":2"#, #""schema":2,"expires_at":"2026-01-31T00:00:00Z""#),
+      ("mackms", "other"), ("latest", "test"),
+      (#""serial":2"#, #""serial":0"#), (#""serial":2"#, #""serial":2,"serial":2"#),
       ("active", "paused"), ("active", "unknown"), ("v0.1.10-beta", "../bad"),
       ("0.1.10-beta", "0.1.10-beta-dev"), ("13.2.1", "13"), ("13.2.1", "13.01"),
       ("2026-01-01T00:00:00Z", "2026-01-02T00:05:01Z"),
-      ("2026-01-31T00:00:00Z", "2026-01-02T00:00:00Z"),
-      ("2026-01-31T00:00:00Z", "2026-01-31T00:00:01Z"),
-      ("2026-01-31T00:00:00Z", "2026-01-31T00:00:00+00:00"),
+      ("2026-01-01T00:00:00Z", "2026-01-01T00:00:00+00:00"),
       (#""build":11"#, #""build":0"#), ("99", "1.0"), ("99", "1e2"), ("99", "true"),
       ("99", "536870913"), ("99", "-1"), ("99", "0"), ("99", "9223372036854775808"),
       (arm, ""), (arm, arm + "," + arm), (arm, arm + "," + asset("other")), (digest, digest.uppercased()),
@@ -170,19 +182,19 @@ private final class TestAgent: AgentRegistration {
 
     // Signatures and issuance metadata can change without invalidating the selected package.
     rejects(try verify(sign(payload + " ")).accept(in: directory))
-    let renewed = payload.replacingOccurrences(of: #""serial":1"#, with: #""serial":2"#)
+    let renewed = payload.replacingOccurrences(of: #""serial":2"#, with: #""serial":3"#)
     let renewal = try verify(sign(renewed)).accept(in: directory)
     precondition(renewal == latest)
     rejects(try first.accept(in: directory))
     let pause = #"""
-      {"schema":1,"product":"mackms","channel":"latest","serial":3,"state":"paused",
-       "issued_at":"2026-01-01T00:00:00Z","expires_at":"2026-01-31T00:00:00Z","release":null}
+      {"schema":2,"product":"mackms","channel":"latest","serial":4,"state":"paused",
+       "issued_at":"2026-01-01T00:00:00Z","release":null}
       """#
     rejects(try verify(sign(pause.replacingOccurrences(of: #","release":null"#, with: ""))))
-    let paused = try verify(sign(pause))
+    let paused = try verify(sign(pause), at: yearsLater)
     rejects(try paused.accept(in: directory))
     rejects(try verify(sign(renewed)).accept(in: directory))
-    let resumed = payload.replacingOccurrences(of: #""serial":1"#, with: #""serial":4"#)
+    let resumed = payload.replacingOccurrences(of: #""serial":2"#, with: #""serial":5"#)
     let result = try verify(sign(resumed)).accept(in: directory)
     precondition(result == latest)
   }

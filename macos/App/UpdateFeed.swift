@@ -3,7 +3,9 @@ import Foundation
 
 enum UpdateFeed {
   static let base = URL(string: "https://updates.machms.dev/mackms")!
+  // Keep the deployed HTTP route. Both checks and installation request the same signed format.
   static let latest = base.appendingPathComponent("v1/latest.json")
+    .appending(queryItems: [URLQueryItem(name: "schema", value: "2")])
   static let releases = URL(string: "https://github.com/machms/mackms/releases")!
   private static let history = URL.applicationSupportDirectory.appendingPathComponent("MacKMS/Updates", isDirectory: true)
 

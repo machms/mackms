@@ -187,18 +187,25 @@ struct UpdateManifest {
   ) throws -> Self {
     let payload = try signedPayload(data, keys: keys)
     let fields = try object(payload)
-    guard fields.count == 8, integer(fields["schema"]) == 1,
+    guard let schema = integer(fields["schema"]),
+      (schema == 2 && fields.count == 7 && fields["expires_at"] == nil)
+        || (schema == 1 && fields.count == 8),
       fields["product"] as? String == "mackms", fields["channel"] as? String == "latest",
       let serial = integer(fields["serial"]), serial > 0,
-      let issued = fields["issued_at"] as? String, let expires = fields["expires_at"] as? String
+      let issued = fields["issued_at"] as? String
     else { throw invalidManifest }
     let formatter = ISO8601DateFormatter()
     guard let start = formatter.date(from: issued), formatter.string(from: start) == issued,
-      let end = formatter.date(from: expires), formatter.string(from: end) == expires,
-      start.timeIntervalSince(now) <= 300, start < end, end.timeIntervalSince(start) <= 30 * 86400, end > now
+      start.timeIntervalSince(now) <= 300
     else {
-      throw Failure(L("更新清单已过期或时间无效，请检查系统时间或稍后重试。",
-                      "The update manifest has expired or its dates are invalid. Check your clock or try again later."))
+      throw Failure(L("更新清单的签发时间无效，请检查系统时间。", "Invalid update issue date. Check your clock."))
+    }
+    // A previously signed v1 document must never gain an unlimited lifetime.
+    if schema == 1 {
+      guard let expires = fields["expires_at"] as? String,
+        let end = formatter.date(from: expires), formatter.string(from: end) == expires,
+        start < end, end.timeIntervalSince(start) <= 30 * 86400, end > now
+      else { throw invalidManifest }
     }
     let release: UpdateRelease?
     switch fields["state"] as? String {
