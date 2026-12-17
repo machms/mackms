@@ -127,7 +127,10 @@ private final class Worker {
   struct Grant {
     // An explicit continuous grant lives only in this running service.
     let expires: Date?
+    let caller: AuditCaller?
   }
+  var hostRejected = false
+  var confirming = false
   var grants = [String: Grant]()
   var watchers = [String: DispatchSourceProcess]()
   var fixedSession: String?
@@ -139,6 +142,9 @@ private final class Worker {
     dependencies = p.http?.dependencies ?? []
     socket = p.socket
     relay = p.relay
+    if let capture = p.capture, try capture.verified(for: p.kind) != capture {
+      throw Failure(L("录制目录已变更，请重新选择。","Capture directory changed. Select it again."))
+    }
     let rule = try verifiedHelper(url, team: team, role: "proxy")
     if p.http?.hasScripts == true || p.interceptor != nil {
       _ = try verifiedHelper(
@@ -170,8 +176,8 @@ private final class Worker {
       } catch where p.interceptor != nil {
         throw Failure(
           L(
-            "Trino 代理启动失败。请检查端口和拦截脚本。修改脚本后，需在「连接参数」中确认更改。",
-            "Could not start the Trino proxy. Check the port and interceptor script. Confirm any script changes in Connection Settings."))
+            "代理启动失败。请检查端口和拦截脚本。修改脚本后，需在「连接参数」中确认更改。",
+            "Could not start the proxy. Check the port and interceptor script. Confirm any script changes in Connection Settings."))
       }
     } catch {
       close()
@@ -220,7 +226,8 @@ private final class Worker {
     watchers.removeAll()
     try? input.fileHandleForWriting.close()
     try? output.fileHandleForReading.close()
-    if process.isRunning && exited.wait(timeout: .now() + 0.3) == .timedOut {
+    let drain = profile.capture == nil ? 0.3 : 3.0
+    if process.isRunning && exited.wait(timeout: .now() + drain) == .timedOut {
       process.terminate()
       if exited.wait(timeout: .now() + 1) == .timedOut && process.isRunning {
         kill(process.processIdentifier, SIGKILL)
@@ -247,6 +254,33 @@ private struct GrantMessage: Encodable {
 }
 
 final class Proxies {
+  let audit: AuditLedger?
+  private var requestConfirmation: ((Summary, UInt32, @escaping (Bool) -> Void) -> Void)?
+
+  func onConfirmation(_ handler: @escaping (Summary, UInt32, @escaping (Bool) -> Void) -> Void) {
+    queue.sync { requestConfirmation = handler }
+  }
+
+  private struct Answer: Encodable {
+    let action = "answer"
+    let approval: UInt32
+    let allow: Bool
+  }
+
+  private func checkConfirmation(_ w: Worker) {
+    guard let requestConfirmation, w.profile.interceptor != nil, !w.confirming,
+          let value = try? w.send(["action":"approval"]), value > 0 else { return }
+    let id = UInt32(value)
+    w.confirming = true
+    requestConfirmation(w.profile, id) { [weak self, weak w] allow in
+      guard let self, let worker = w else { return }
+      self.queue.sync {
+        guard self.workers[worker.profile.name] === worker else { return }
+        worker.confirming = false
+        _ = try? worker.send(Answer(approval: id, allow: allow))
+      }
+    }
+  }
   private let team: String
   private let executable: URL
   private var workers = [String: Worker]()
@@ -255,10 +289,11 @@ final class Proxies {
   private let timer: DispatchSourceTimer
 
   init(
-    team: String,
+    team: String, audit: AuditLedger? = nil,
     executable: URL = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent(
       "kms-proxy")
   ) {
+    self.audit = audit
     self.team = team
     self.executable = executable
     timer = DispatchSource.makeTimerSource(queue: queue)
@@ -308,11 +343,30 @@ final class Proxies {
   }
 
   // If relay state is uncertain, only this shared group must be torn down.
+  private func pollEvents(_ w: Worker) {
+    guard audit != nil, w.isRunning else { return }
+    if let n = try? w.send(["action":"auth-failures"]), n > 0 {
+      audit?.record(.failed, w.profile, caller: nil, count: n)
+    }
+    if w.profile.kind == "ssh", let n = try? w.send(["action":"host-failures"]), n > 0 {
+      w.hostRejected = true
+      audit?.record(.hostFailed, w.profile, caller: nil, count: n)
+    }
+  }
+
+  private func closeWorker(_ w: Worker) {
+    pollEvents(w)
+    for grant in w.grants.values {
+      audit?.record(.revoked, w.profile, caller: grant.caller, expires: grant.expires)
+    }
+    w.close()
+  }
+
   private func removeGroup(_ group: String) {
     routers.removeValue(forKey: group)?.close()
     for (name, w) in workers where w.profile.group == group {
       workers.removeValue(forKey: name)
-      w.close()
+      closeWorker(w)
     }
   }
 
@@ -333,7 +387,7 @@ final class Proxies {
         if !revokeRelay(group, id) { break }
       }
     }
-    w.close()
+    closeWorker(w)
     cleanupRouters()
   }
 
@@ -344,7 +398,8 @@ final class Proxies {
   ) throws -> [String:
     [String: String]]
   {
-    try queue.sync {
+    let caller = AuditCaller.current
+    return try queue.sync {
       expire()
       guard ttl.map({ (1...28800).contains($0) }) ?? (pid == nil) else {
         throw Failure(L("请指定有效期限", "Specify a valid duration."))
@@ -406,7 +461,7 @@ final class Proxies {
           }
           let grant = UUID().uuidString.replacingOccurrences(of: "-", with: "")
           started.append((p.name, grant))
-          worker.grants[grant] = Worker.Grant(expires: until)
+          worker.grants[grant] = Worker.Grant(expires: until, caller: caller)
           guard mode == "session" else { continue }
           let name = p.name
           if let pid {
@@ -425,7 +480,7 @@ final class Proxies {
           let secret = login?.password ?? (UUID().uuidString + UUID().uuidString)
           var message = GrantMessage(
             id: grant, secret: secret, expires: until.map { Int64($0.timeIntervalSince1970.rounded(.up)) } ?? 0,
-            username: login?.username)
+            username: fixed && spec.supportsBucketMode ? "mackms" : login?.username)
           _ = try worker.send(message)
           if let group = p.http?.group, !group.isEmpty {
             guard let router = routers[group] else {
@@ -446,6 +501,11 @@ final class Proxies {
               bucket: originalBucket)
           }
         }
+        for (name,id) in started {
+          if let w = workers[name], let grant = w.grants[id] {
+            audit?.record(.created, w.profile, caller: caller, expires: grant.expires)
+          }
+        }
         return local
       } catch {
         for (name, grant) in started { drop(name, grant) }
@@ -462,18 +522,22 @@ final class Proxies {
         remove(name)
         continue
       }
+      if probeRouters { pollEvents(w); checkConfirmation(w) }
       for (id, grant) in w.grants {
         if let expiry = grant.expires, expiry <= now { drop(name, id) }
       }
     }
     for (group, router) in routers {
+      if probeRouters { pollEvents(router) }
       if !router.isRunning || (probeRouters && (try? router.send(["action": "status"])) == nil) {
         removeGroup(group)
       }
     }
   }
   private func drop(_ name: String, _ grant: String) {
-    guard let w = workers[name], w.grants.removeValue(forKey: grant) != nil else { return }
+    guard let w = workers[name], let removed = w.grants.removeValue(forKey: grant) else { return }
+    let expired = removed.expires.map { $0 <= Date() } ?? false
+    audit?.record(expired ? .expired : .revoked, w.profile, caller: removed.caller, expires: removed.expires)
     if w.fixedSession == grant { w.fixedSession = nil }
     w.watchers.removeValue(forKey: grant)?.cancel()
     if let group = w.profile.group, !group.isEmpty, !revokeRelay(group, grant) {
@@ -500,7 +564,9 @@ final class Proxies {
             expires: deadlines.min().map { Int64($0.timeIntervalSince1970) } ?? 0,
             sessions: w.profile.access == "session" ? w.grants.keys.sorted() : [],
             version: w.profile.version, detail: w.profile.detail, fixedSession: w.fixedSession,
-            untilShutdown: deadlines.count < w.grants.count, debugMode: w.debugMode
+            untilShutdown: deadlines.count < w.grants.count, debugMode: w.debugMode, recording: w.profile.capture != nil,
+            dropped: w.profile.capture != nil ? (try? w.send(["action":"capture-drops"])) : nil,
+            hostRejected: w.hostRejected
           ))
       }
       return result.filter { workers[$0.name] != nil }.sorted { $0.name < $1.name }
@@ -575,7 +641,7 @@ final class Proxies {
     }
   }
   private func removeAll() {
-    workers.values.forEach { $0.close() }
+    workers.values.forEach(closeWorker)
     workers.removeAll()
     routers.values.forEach { $0.close() }
     routers.removeAll()

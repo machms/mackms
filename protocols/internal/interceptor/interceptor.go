@@ -20,6 +20,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/machms/mackms/internal/core"
 	"github.com/machms/mackms/internal/scriptlab"
 )
 
@@ -149,7 +150,7 @@ func (p *Plugin) invoke(ctx context.Context, input any, check bool) (bool, error
 	frame.Write(make([]byte, 4))
 	enc := json.NewEncoder(&frame)
 	enc.SetEscapeHTML(false)
-	job := map[string]any{"run": "intercept", "phase": "intercept", "source": p.source, "check": check, "input": input}
+	job := map[string]any{"run": "intercept", "phase": "intercept", "source": p.source, "check": check, "input": input, "confirmation": !check && !p.preview}
 	if err := enc.Encode(job); err != nil || frame.Len()-4 > maxFrame || ctx.Err() != nil {
 		return false, errRun
 	}
@@ -178,9 +179,9 @@ func (p *Plugin) invoke(ctx context.Context, input any, check bool) (bool, error
 	}
 	_, err = frame.WriteTo(inputPipe)
 	inputPipe.Close()
-	// Live traffic accepts exactly one framed boolean followed by EOF. Only
+	// Live traffic accepts exactly one boolean or confirmation frame. Only
 	// offline previews can inspect the runner's bounded failure frame.
-	limit := 10
+	limit := 14 // one more than the 4-byte length and nine JSON bytes of "confirm"
 	if p.preview {
 		limit = 128
 	}
@@ -193,6 +194,11 @@ func (p *Plugin) invoke(ctx context.Context, input any, check bool) (bool, error
 		return false, errRun
 	}
 	switch string(reply) {
+	case "\x00\x00\x00\x09\"confirm\"":
+		if !check && !p.preview {
+			return false, core.ErrConfirm
+		}
+		return false, errRun
 	case "\x00\x00\x00\x04true":
 		return true, nil
 	case "\x00\x00\x00\x05false":

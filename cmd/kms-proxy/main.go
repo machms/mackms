@@ -48,7 +48,9 @@ func run(in io.Reader, out io.Writer) {
 	for {
 		var q struct {
 			core.Grant
-			Mode string
+			Mode     string
+			Approval uint32
+			Allow    bool
 		}
 		if err := dec.Decode(&q); err != nil {
 			if err != io.EOF {
@@ -81,6 +83,28 @@ func run(in io.Reader, out io.Writer) {
 				return
 			}
 			if n, err := out.Write(body); err != nil || n != len(body) {
+				return
+			}
+			continue
+		case "approval":
+			if ack(r.PendingApproval()) != nil {
+				return
+			}
+			continue
+		case "answer":
+			r.AnswerApproval(q.Approval, q.Allow)
+		case "auth-failures":
+			if ack(r.AuthFailures()) != nil {
+				return
+			}
+			continue
+		case "host-failures":
+			if ack(r.HostFailures()) != nil {
+				return
+			}
+			continue
+		case "capture-drops":
+			if ack(r.Drops()) != nil {
 				return
 			}
 			continue

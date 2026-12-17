@@ -80,6 +80,7 @@ extension ProtocolSpec {
     switch id {
     case "redis":
       return L("主机、端口、ACL 用户名、密码和数据库编号", "Host, port, ACL username, password, and database number")
+    case "ssh": return L("终端、远程命令、文件传输和跳板机", "Shell, commands, file transfer and jump hosts")
     case "mysql": return L("主机、端口、用户名、密码和默认数据库", "Host, port, username, password, and default database")
     case "trino": return L("Coordinator、密码或 JWT、Catalog 和 Schema", "Coordinator, password or JWT, catalog, and schema")
     case "s3", "aliyun-oss":
@@ -154,6 +155,7 @@ struct ProxyDraft {
     access = old?.access ?? defaultAccess
     bucketMode = old.map { $0.bucketMode ?? .alias } ?? .original
     temporary = old?.fields.contains("token") == true && item.kind != "env"
+    if old == nil && item.kind == "ssh" { entries = ["shell":"enabled", "exec":"enabled", "sftp":"enabled"] }
     if old == nil && item.kind == "trino" { entries["auth"] = "PASSWORD" }
   }
 

@@ -73,7 +73,7 @@ notices="$app/Resources/MCP-Licenses"
 mkdir -p "$notices"
 for module in github.com/modelcontextprotocol/go-sdk github.com/google/jsonschema-go \
     github.com/segmentio/{asm,encoding} github.com/yosida95/uritemplate/v3 \
-    golang.org/x/{oauth2,sync,sys,time}; do
+    golang.org/x/{crypto,oauth2,sync,sys,time}; do
     install -m 644 "$(go list -m -f '{{.Dir}}' "$module")/LICENSE" "$notices/${module//\//-}.txt"
 done
 

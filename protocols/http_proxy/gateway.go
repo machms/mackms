@@ -239,7 +239,12 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		trace.Log("http.error", "code", code)
 		result(w, code, message)
 	}
-	reject := func() { fail(41001, locale.Text("本地应用或会话无效", "Invalid local app or session")) }
+	reject := func() {
+		if g.r != nil {
+			g.r.AuthFailed(c)
+		}
+		fail(41001, locale.Text("本地应用或会话无效", "Invalid local app or session"))
+	}
 	if r.URL.IsAbs() || !strings.HasPrefix(r.RequestURI, "/") || len(h.Values("X-KMS-Session")) != 1 ||
 		r.Method != "GET" && r.Method != "POST" || len(r.Trailer) > 0 || !validRequestHeaders(h) {
 		reject()
@@ -323,6 +328,12 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(41002, locale.Text("输出路径无效", "Invalid output path"))
 		return
 	}
+	flow := g.r.Flow(c)
+	start := time.Now()
+	if err := flow.HTTPRequest(r, m.ID, false); err != nil {
+		fail(41006, locale.Text("请求录制失败", "Request recording failed"))
+		return
+	}
 	trace.Log("http.forward", "method", r.Method, "matched", m.r != nil, "bytes", r.ContentLength)
 	post := false
 	proxy := httputil.ReverseProxy{
@@ -337,6 +348,9 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ModifyResponse: func(res *http.Response) error {
 			trace.Log("http.response", "status", res.StatusCode, "bytes", res.ContentLength)
 			post = true
+			if err := flow.HTTPResponse(res, start, false); err != nil {
+				return err
+			}
 			strip(res.Header)
 			res.Trailer = nil
 			if res.StatusCode < 200 {

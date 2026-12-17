@@ -1,6 +1,7 @@
 package mysql
 
 import (
+	"crypto/tls"
 	"crypto/x509"
 	"fmt"
 	"net"
@@ -38,6 +39,7 @@ func TestMySQLBridge(t *testing.T) {
 			testMySQLBridge(t, tc.clientDB, tc.defaultDB, tc.wantDB, true, true)
 		})
 	}
+	t.Run("loopback TLS", func(t *testing.T) { testMySQLBridge(t, "", "tls-db", "tls-db", true, true) })
 	t.Run("legacy result format", func(t *testing.T) { testMySQLBridge(t, "", "", "", false, false) })
 	t.Run("incompatible result format", func(t *testing.T) { testMySQLBridge(t, "", "", "", true, false) })
 }
@@ -90,6 +92,9 @@ func testMySQLBridge(t *testing.T, clientDB, defaultDB, wantDB string, clientDep
 	if defaultDB != "" {
 		values["database"] = defaultDB
 	}
+	if defaultDB == "tls-db" {
+		values["local_tls"] = "enabled"
+	}
 	w := core.New(core.Profile{Kind: "mysql", Access: "session", Values: values})
 	w.Roots = x509.NewCertPool()
 	w.Roots.AddCert(tlsServer.Certificate())
@@ -105,6 +110,10 @@ func testMySQLBridge(t *testing.T, clientDB, defaultDB, wantDB string, clientDep
 	connect := func(pass string) (*client.Conn, error) {
 		return client.ConnectWithTimeout(local.Addr().String(), "session", pass, clientDB, 3*time.Second, func(c *client.Conn) error {
 			c.ReadTimeout = 5 * time.Second
+			if defaultDB == "tls-db" {
+				// The fixture is ephemeral. Production upstream verification is exercised separately.
+				c.SetTLSConfig(&tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
+			}
 			if !clientDeprecatesEOF {
 				c.UnsetCapability(mysql.CLIENT_DEPRECATE_EOF)
 			}

@@ -354,7 +354,75 @@ private final class PendingAuthentication: LAContext {
     precondition(!reasons.contains { $0.contains(login.password) })
   }
 
+  private static func testAuditAndRecording() throws {
+    let base = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+      .appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: base, withIntermediateDirectories: false,
+      attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: base) }
+    let ledger = AuditLedger(folder: base.appendingPathComponent("audit"), limit: 4096)
+    let store = TestVault()
+    var allow = true
+    let service = Service(vault: store, proxies: Proxies(team: "TEST",audit: ledger)) { _ in
+      if !allow { throw Failure("cancel") }
+    }
+    func run(_ q: Request, cli: Bool = false) -> Reply {
+      service.response(to: q,cli: cli,pid: getpid())
+    }
+    let secret = "never-write-this-value"
+    let item = Profile(name: "example",kind: "env",values: ["token":secret])
+    store.items[item.name] = item
+    let launch = Request(action: "run",refs: ["ITEM":"kms://example/token"],argv:["/bin/true",secret],cwd:"/tmp")
+    allow = false
+    precondition(run(launch,cli:true).error != nil)
+    allow = true
+    precondition(run(launch,cli:true).env?["ITEM"] == secret)
+    let target = Profile(name: "server",kind: "ssh",
+      values:["host":"private-hostname","username":"private-login","password":secret,"port":"22"],port:12222,access:"session")
+    let ssh = proxySpecs["ssh"]!
+    let hop = #"{"host":"relay.test","username":"user","password":"fixture"}"#
+    var fixture = target.values
+    fixture["jump_hosts"] = "[\(hop)]"
+    try ssh.validate(fixture, previous: nil, changes: fixture)
+    for invalid in ["[]", "[{}]", "[" + Array(repeating: hop, count: 5).joined(separator: ",") + "]"] {
+      fixture["jump_hosts"] = invalid
+      precondition((try? ssh.validate(fixture, previous: nil, changes: fixture)) == nil)
+    }
+    store.items[target.name] = target
+    let settings = CaptureSettings(root: base.path)
+    var change = Request(action:"update-connection",name:target.name,version:target.version,capture:settings)
+    precondition(run(change,cli:true).error != nil)
+    allow = false
+    precondition(run(change).error != nil && store.items[target.name]?.capture == nil)
+    allow = true
+    if let message = run(change).error { fatalError(message) }
+    let saved = try store.get(target.name)
+    precondition(saved.capture?.inode != nil && saved.capture?.input == false)
+    change.version = saved.version
+    let link = base.appendingPathComponent("link")
+    try FileManager.default.createSymbolicLink(at:link,withDestinationURL:base)
+    change.capture?.root = link.path
+    precondition(run(change).error != nil)
+    let read = Request(action:"audit")
+    precondition(run(read,cli:true).error != nil)
+    let rows = try ledger.read()
+    precondition(rows.map(\.code) == [.capture,.modified,.approved,.denied])
+    let text = String(decoding: try JSONEncoder().encode(rows),as:UTF8.self)
+    precondition(!text.contains(secret) && !text.contains("private-hostname") && !text.contains("private-login"))
+    for _ in 0..<50 { ledger.record(.failed,target.summary,caller:nil) }
+    let rotated = try ledger.read()
+    precondition(rotated.count < 50 && !rotated.isEmpty)
+    allow = false
+    precondition(run(Request(action:"clear-audit")).error != nil)
+    allow = true
+    precondition(run(Request(action:"clear-audit")).error == nil)
+    precondition(run(read).audit?.isEmpty == true)
+    service.lock()
+    precondition(run(read).error != nil)
+  }
+
   static func main() throws {
+    try testAuditAndRecording()
     try AppLanguage.$current.withValue(.chinese) {
       try testService()
       try testEnglishRequests()
@@ -996,7 +1064,7 @@ private final class PendingAuthentication: LAContext {
     precondition(permanent.values["expires"] == nil && permanent.values["token"] == nil)
     let conn = proxySpecs["s3"]!.localValues(port: 19001, grant: "local", secret: "only")
     precondition(
-      conn == ["endpoint": "http://127.0.0.1:19001", "bucket": "files", "session_token": "only"])
+      conn == ["endpoint": "http://127.0.0.1:19001", "bucket": "files", "session_token": "only", "access_key_id":"local", "secret_access_key":"only"])
 
     for kind in ["s3", "aliyun-oss"] {
       var explicit = sample(kind)

@@ -16,6 +16,43 @@ extension ProtocolSpec {
         try field.validate(value)
       }
     }
+    if id == "ssh" {
+      func checkIdentity(_ entry: [String: String]) throws {
+        let key = !(entry["private_key"] ?? "").isEmpty
+        guard key != (!(entry["password"] ?? "").isEmpty),
+          key || ((entry["passphrase"] ?? "").isEmpty && (entry["certificate"] ?? "").isEmpty)
+        else {
+          throw Failure(
+            L(
+              "每台 SSH 主机都需填写密码或私钥，二选一。",
+              "Provide either a password or a private key for each SSH host."))
+        }
+      }
+      try checkIdentity(values)
+      if let chain = values["jump_hosts"], !chain.isEmpty {
+        let invalid = Failure(
+          L(
+            "跳板机链应为含 1 至 4 台主机的 JSON 数组，字段值均为字符串。",
+            "Enter 1 to 4 jump hosts as a JSON array with string values."))
+        guard let hops = try? JSONDecoder().decode([[String: String]].self, from: Data(chain.utf8)),
+          (1...4).contains(hops.count)
+        else { throw invalid }
+        let keys: Set<String> = [
+          "host", "port", "username", "fingerprint", "password",
+          "private_key", "passphrase", "certificate",
+        ]
+        for hop in hops {
+          guard Set(hop.keys).isSubset(of: keys), let host = hop["host"], !host.isEmpty,
+            host.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+            !(hop["username"] ?? "").isEmpty
+          else { throw invalid }
+          for field in fields {
+            if let value = hop[field.key], !value.isEmpty { try field.validate(value) }
+          }
+          try checkIdentity(hop)
+        }
+      }
+    }
     // Never let a partial update move retained credentials to a new destination.
     if let old = previous,
       fields.contains(where: { $0.target && (old.values[$0.key] ?? "") != (values[$0.key] ?? "") })

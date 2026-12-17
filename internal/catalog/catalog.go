@@ -51,7 +51,11 @@ func (d Definition) Field(key string) (Field, bool) {
 // errors here may contain values provided in the profile.
 func (d Definition) Validate(values map[string]string) error {
 	for key, value := range values {
-		if _, ok := d.Field(key); !ok || len(value) > 4096 || strings.ContainsRune(value, 0) {
+		limit := 4096
+		if key == "jump_hosts" || key == "private_key" || key == "certificate" {
+			limit = 65536
+		}
+		if _, ok := d.Field(key); !ok || len(value) > limit || strings.ContainsRune(value, 0) {
 			return errors.New(locale.Text("代理字段无效", "Invalid proxy field"))
 		}
 	}

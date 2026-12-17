@@ -114,12 +114,14 @@ mkms run -p orders-dev -- python ./xx.py
 
 展开侧栏的「代理配置」可按协议查看配置。点击协议可直接新增该类型的代理，点击配置名可定位到右侧对应行。列表较长时可上下滚动。名称左侧的绿点表示代理正在运行，停止后绿点消失。
 
-代理监听 `127.0.0.1`，默认使用 `session`。以下示例使用命令行管理代理。新增时可省略 `--port`，使用该协议的[默认本地端口](docs/protocols.md)。表单中的 `port` 是远端端口，新建时回车可采用提示的默认值。上游强制 TLS 并校验证书，请填写证书覆盖的主机名。可选字段留空后回车。
+代理监听 `127.0.0.1`，默认使用 `session`。以下示例使用命令行管理代理。新增时可省略 `--port`，使用该协议的[默认本地端口](docs/protocols.md)。表单中的 `port` 是远端端口，新建时回车可采用提示的默认值。数据库、Redis、Kafka 和对象存储上游使用 TLS 并校验证书。SSH 校验主机密钥。可选字段留空后回车。
 
 ```sh
 mkms proxy add dev-db     --type mysql      --port 13306
 mkms proxy add dev-trino  --type trino      --port 18082
 mkms proxy add dev-cache  --type redis      --port 16379
+mkms proxy add dev-shell  --type ssh        --port 12222
+mkms ssh dev-shell
 mkms proxy add dev-files  --type aliyun-oss --port 19000
 mkms proxy add dev-bucket --type s3         --port 19001
 mkms proxy add dev-events --type kafka      --port 19092
@@ -130,9 +132,10 @@ mkms proxy info dev-db
 | 类型 | Keychain 保存的上游信息 | 会话模式下提供给应用的字段 |
 | --- | --- | --- |
 | `mysql` | 主机、端口、用户名、密码、可选默认库（客户端未指定库时使用） | `host`、`port`、`username`、`password` |
+| `ssh` | 主机、端口、用户名、私钥或密码，可选主机指纹、跳板链和转发白名单 | `host`、`port`、`username`、`password` |
 | `trino` | Coordinator 主机、端口、用户名、密码或 JWT，可选默认 Catalog 和 Schema | `host`、`port`、`username`、`password`、`session_token` |
 | `redis` | 主机、端口、可选 ACL 用户、密码、可选 DB | `host`、`port`、`username`、`password` |
-| `aliyun-oss` / `s3` | Endpoint、区域、桶、AK/SK，可选临时令牌和 RFC3339 到期时间 | `endpoint`、`bucket`、`session_token` |
+| `aliyun-oss` / `s3` | Endpoint、区域、桶、AK/SK，可选临时令牌和 RFC3339 到期时间 | `endpoint`、`bucket`、`access_key_id`、`secret_access_key`、`session_token` |
 | `kafka` | 逗号分隔的全部 broker 地址、SASL 机制、用户名、密码 | `bootstrap_servers`、`username`、`password` |
 | `http` | 每个输入 Host 的固定输出地址、规则、变量引用与可选脚本 | `base_url`、`session_token`、共享端口的 `app_id` |
 
@@ -147,7 +150,7 @@ mkms proxy info dev-db
 ### 在客户端保存固定连接参数
 
 1. 在「代理配置」保存使用「口令认证」的代理，点击这一行的「连接参数」。填入自行设定的本地凭据。请勿复用上游账号和密码。
-2. 在客户端配置一次本地地址和凭据。Redis、MySQL、Kafka、Trino 使用本地用户名和口令。Redis 需同时发送两者。Trino 使用 HTTP Basic，见 [Python 连接示例](docs/trino.md)。HTTP、S3 和 OSS 将自设的令牌填入 `X-KMS-Session` 请求头。HTTP 共享端口还需填写 `X-KMS-App`，同组的令牌不能重复。
+2. 在客户端配置一次本地地址和凭据。Redis、MySQL、SSH、Kafka、Trino 使用本地用户名和口令。Redis 需同时发送两者。Trino 使用 HTTP Basic，见 [Python 连接示例](docs/trino.md)。S3 和 OSS 可用本地 AK `mackms` 和自设令牌作为 SK。HTTP 及沿用旧接法的对象存储客户端将令牌填入 `X-KMS-Session` 请求头。HTTP 共享端口还需填写 `X-KMS-App`，同组的令牌不能重复。
 3. 点击「启动代理」，选择 30 分钟、1 小时、8 小时或「持续运行至关机」并授权。到期后可用相同参数再次启动，无需执行 `mkms run`。点击「停止直连」只撤销固定口令对应的授权。
 
 已创建的代理也可直接打开「连接参数」。本地地址固定为 `127.0.0.1`。端口、用户名、口令或令牌都能单独修改，无需重新填写上游信息。**已保存的口令或令牌留空会保留原值**，输入新值可替换，点击「清除」需单独确认。只用 `mkms run` 时可不设置固定凭据。
@@ -210,6 +213,10 @@ mkms proxy update dev-cache --access session
 
 管理界面锁定时可直接点击「停止所有代理」。在 GUI 解锁或执行 `mkms unlock` 后可重新管理配置。「持续运行至关机」仅对本次启动生效，不延长上游凭据寿命。S3 和 OSS 使用 STS 时，代理授权最晚在临时凭据到期时结束。
 
+### 审计和录制
+
+在「审计记录」搜索授权、撤销、认证失败和配置变更。业务录制默认关闭，可在每个代理的「连接参数」里单独启用。运行时红点表示正在录制。锁屏后已授权的代理仍会录制，手动锁定会停止代理。详见 [SSH 接入、审计与录制](docs/recording.md)。
+
 ### 调试日志和 SQL 拦截
 
 在「正在运行」点击代理行的终端图标，选择「连接与转发」查看运行日志。所有协议默认关闭日志。Trino 可单独授权「含 SQL 和结果」，显示 SQL、每页长度和结果片段。详细日志可能含敏感业务数据，仅在本机内存中保留。关闭窗口会继续记录，关闭日志、锁屏或停止代理会清空。
@@ -226,11 +233,12 @@ mkms proxy update dev-cache --access session
 
 代理默认保留业务名称和数据，处理认证、连接地址及必要的协议校验。Kafka 仍将 Broker 地址映射到本机，HTTP 路径改写和脚本按已配置的规则运行。
 
-本地使用回环连接，不提供本地 TLS 或按业务进程身份授权。会话口令在有效期内可由持有者使用。上游的授权范围仍由其账号权限决定。查询结果、错误内容或系统网络观测可能暴露上游身份，例如 `SELECT USER()`。
+本地使用回环连接。MySQL 可开启本地 TLS，SSH 双端独立握手。TCP 端口不按客户端进程身份授权。会话口令在有效期内可由持有者使用。上游的授权范围仍由其账号权限决定。查询结果、错误内容或系统网络观测可能暴露上游身份，例如 `SELECT USER()`。
 
 | 协议 | 本地接法和范围 |
 | --- | --- |
-| MySQL | TCP，支持本地 `mysql_native_password` 的驱动。免密使用 `kms` 和空密码。支持常用查询、事务和预处理协议，拒绝换用户、复制指令及 `LOCAL INFILE`。未覆盖所有 JDBC 和连接池组合。 |
+| [SSH](docs/recording.md) | 支持交互终端、exec、SFTP 和跳板链。本地转发需逐个允许目标，拒绝反向转发、Agent 转发和 X11。 |
+| MySQL | TCP，可选 `local_tls=enabled` 兼容 SSLRequest，支持本地 `mysql_native_password` 的驱动。免密使用 `kms` 和空密码。支持常用查询、事务和预处理协议，拒绝换用户、复制指令及 `LOCAL INFILE`。未覆盖所有 JDBC 和连接池组合。 |
 | [Trino](docs/trino.md) | 本地 HTTP，默认 `127.0.0.1:18082`，固定账号或临时会话。上游 HTTPS，支持密码或 JWT。使用 Direct 协议提交 SQL、分页、心跳和取消。分页地址绑定当前授权，暂不支持 Spooling。 |
 | Redis | RESP2/3，首条 `AUTH` 或 `HELLO … AUTH`。免密可直接发命令。支持单节点和单一稳定入口，不支持原生 Cluster、Sentinel、重新认证或 `RESET`。 |
 | 阿里云 OSS | 录入地域域名，例如 `oss-cn-hangzhou.aliyuncs.com`，区域填 `cn-hangzhou`。上游使用真实桶域名与 OSS V4。 |
@@ -255,7 +263,7 @@ mkms proxy info dev-bucket
 
 启用实验性别名使用 `--bucket-mode alias`。未记录模式的旧配置继续使用 `files`，更新其他设置时保留已有选择。`mkms run` 的 `proxy://dev-bucket/bucket` 自动提供所选桶名。固定连接的客户端需同步修改桶名。
 
-会话模式需由请求拦截器添加 `X-KMS-Session`，值为 `session_token`。禁用 SDK 默认凭据链和自动区域发现。支持单对象读、查头、上传、Range 与 ListObjectsV2。暂不支持删除、分片、预签名 URL、`aws-chunked` 和回调。临时凭据到期后须更新。MacKMS 只通过 XPC 管理配置，对象存储转发保留原协议的 HTTP 方法与状态。
+会话模式支持[本地 AK/SK 签名](docs/recording.md#对象存储与-mysql)，也可沿用 `X-KMS-Session` 和 `session_token`。请显式配置本地凭据和区域，关闭自动区域发现。支持单对象读、查头、上传、Range 与 ListObjectsV2。暂不支持删除、分片、预签名 URL、`aws-chunked` 和回调。临时凭据到期后须更新。MacKMS 只通过 XPC 管理配置，对象存储转发保留原协议的 HTTP 方法与状态。
 
 ## 许可证
 

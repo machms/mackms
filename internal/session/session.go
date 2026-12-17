@@ -11,6 +11,7 @@ import (
 type credential struct {
 	username string // Empty for temporary grants and token-only protocols.
 	secret   string
+	sshUsed  bool
 }
 
 type binding struct {
@@ -64,6 +65,17 @@ func (m *Manager) Untrack(c net.Conn) {
 	}
 }
 
+// Bound returns the authenticated grant, never a credential from another session.
+func (m *Manager) Bound(c net.Conn) (string, string, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if b := m.clients[c]; b != nil {
+		g := m.grants[b.grant]
+		return b.grant, g.username, g.secret
+	}
+	return "", "", ""
+}
+
 func (m *Manager) Count() uint32 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -88,7 +100,7 @@ func (m *Manager) GrantWithUsername(id, secret, username string) bool {
 			return false
 		}
 	}
-	m.grants[id] = credential{username, secret}
+	m.grants[id] = credential{username: username, secret: secret}
 	return true
 }
 

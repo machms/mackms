@@ -59,11 +59,11 @@ func call(q request) (reply, error) {
 func readHidden(field string) (string, error) {
 	prompt := C.CString(fmt.Sprintf(locale.Text("%s（隐藏输入）> ", "%s (hidden input)> "), field))
 	defer C.free(unsafe.Pointer(prompt))
-	var data [4098]byte
+	var data [65538]byte
 	defer clear(data[:])
 	p := C.readpassphrase(prompt, (*C.char)(unsafe.Pointer(&data[0])), C.size_t(len(data)), C.RPP_REQUIRE_TTY)
-	if p == nil || data[4096] != 0 {
-		return "", errors.New(locale.Text("需要交互终端且字段不得超过 4096 字节", "Use an interactive terminal and enter at most 4096 bytes per field"))
+	if p == nil || data[65536] != 0 {
+		return "", errors.New(locale.Text("需要交互终端且输入不得超过 64 KiB", "Use an interactive terminal and enter at most 64 KiB"))
 	}
 	return C.GoString(p), nil
 }

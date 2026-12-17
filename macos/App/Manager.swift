@@ -314,6 +314,14 @@ private let serviceErrorDomain = "SMAppServiceErrorDomain"  // The exported cons
     environments = reply.environments ?? []
     running = reply.running ?? []
   }
+  func audit(clear: Bool) async throws -> [AuditEntry] {
+    let epoch = generation
+    let result = await request(Request(action: clear ? "clear-audit" : "audit"), team)
+    guard !Task.isCancelled, connected, !locked, !locking, generation == epoch, let rows = result.audit
+    else { throw Failure(result.error ?? L("无法读取审计记录。", "Cannot read audit history.")) }
+    return rows
+  }
+
   func httpConfig(for original: Summary) async throws -> HTTPConfig {
     guard !pollingPaused, !installingApplication else {
       throw Failure(L("请先重新连接后台服务。", "Reconnect to the background service first."))

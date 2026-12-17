@@ -188,7 +188,7 @@ extension WorkerTests {
     print("HTTP OK · signed Pre/Post, Profile, shared listener, rotation, screen lock and manual lock")
   }
 
-  static func probeHTTP(_ port: Int, app: String, token: String) throws -> Int? {
+  static func probeHTTP(_ port: Int, app: String, token: String, sql: String? = nil) throws -> Int? {
     let fd = socket(AF_INET, SOCK_STREAM, 0)
     guard fd >= 0 else { throw Failure("socket") }
     defer { close(fd) }
@@ -206,9 +206,14 @@ extension WorkerTests {
     }
     if status < 0 && errno == ECONNREFUSED { return nil }
     guard status == 0 else { throw Failure("listener unavailable") }
-    let request =
-      "GET / HTTP/1.1\r\nHost: missing.test\r\nX-KMS-App: \(app)\r\n"
+    let request: String
+    if let sql {
+      request = "POST /v1/statement HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n"
+        + "X-KMS-Session: \(token)\r\nConnection: close\r\nContent-Length: \(sql.utf8.count)\r\n\r\n" + sql
+    } else {
+      request = "GET / HTTP/1.1\r\nHost: missing.test\r\nX-KMS-App: \(app)\r\n"
       + "X-KMS-Session: \(token)\r\nConnection: close\r\n\r\n"
+    }
     let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
     try handle.write(contentsOf: Data(request.utf8))
     let raw = try handle.readToEnd() ?? Data()

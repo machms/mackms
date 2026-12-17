@@ -39,6 +39,8 @@ local_templates:
   object_storage:
     endpoint: local_http_endpoint
     bucket: local_bucket
+    access_key_id: session_id
+    secret_access_key: session_secret
     session_token: session_secret
   http:
     base_url: local_http_endpoint
@@ -84,6 +86,32 @@ protocols:
       - ref: username
       - ref: password
       - {key: database, label: 默认数据库, label_en: Default Database, type: string}
+      - {key: local_tls, label: 本地 TLS（临时证书）, label_en: Local TLS (temporary certificate), type: select, options: [enabled, disabled]}
+
+  ssh:
+    name: SSH
+    module: sshproxy
+    category: terminal
+    icon: terminal
+    default_port: 12222
+    env_prefix: SSH
+    local_template: database
+    description: 使用密码或私钥。指纹留空时校验 known_hosts。默认允许终端、exec 和 SFTP，转发需指定目标。
+    description_en: Use a password or private key. A blank fingerprint uses known_hosts. Shell, exec and SFTP default to enabled. Forwarding requires a target list.
+    fields:
+      - ref: host
+      - {ref: port, default: 22}
+      - ref: username
+      - {ref: password, required: false}
+      - {key: fingerprint, label: 主机 SHA256 指纹, label_en: Host SHA256 fingerprint, type: string, target: true, pattern: 'SHA256:[A-Za-z0-9+/]{43}'}
+      - {key: private_key, label: 私钥（PEM 或 Base64）, label_en: Private key (PEM or Base64), type: password, sensitive: true}
+      - {key: passphrase, label: 私钥口令, label_en: Key passphrase, type: password, sensitive: true}
+      - {key: certificate, label: SSH 用户证书, label_en: SSH user certificate, type: password, sensitive: true}
+      - {key: jump_hosts, label: 跳板机链（JSON 数组）, label_en: Jump hosts (JSON array), type: password, sensitive: true, target: true}
+      - {key: shell, label: 交互终端, label_en: Interactive terminal, type: select, options: [enabled, disabled]}
+      - {key: exec, label: 远程命令, label_en: Remote commands, type: select, options: [enabled, disabled]}
+      - {key: sftp, label: 文件传输, label_en: File transfer, type: select, options: [enabled, disabled]}
+      - {key: forwards, label: 转发白名单（host:port）, label_en: 'Forward targets (host:port)', type: host_list, max_items: 32, target: true}
 
   trino:
     name: Trino

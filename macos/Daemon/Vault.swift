@@ -73,7 +73,7 @@ struct Vault {
     let metadata = try JSONEncoder().encode(profile.summary)
     guard profile.bindings == nil, profile.socket == nil, profile.relay == nil,
       profile.router == nil,
-      data.count <= (profile.kind == "http" ? 96 : 12) * 1024
+      data.count <= (["http","ssh"].contains(profile.kind) ? 96 : 16) * 1024
     else { throw Failure(L("条目过大或含运行时数据", "The entry is too large or contains runtime data.")) }
     if let original {
       // Rename the account and replace both copies of the name in a single Keychain operation.

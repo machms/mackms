@@ -7,6 +7,7 @@
 | --- | --- | --- | ---: | --- | --- |
 | redis | Redis | [redis](../protocols/redis/) | 16379 | REDIS | session、loopback |
 | mysql | MySQL | [mysql](../protocols/mysql/) | 13306 | DB | session、loopback |
+| ssh | SSH | [sshproxy](../protocols/sshproxy/) | 12222 | SSH | session、loopback |
 | trino | Trino | [trino](../protocols/trino/) | 18082 | TRINO | session |
 | aliyun-oss | 阿里云 OSS | [aliyun_oss](../protocols/aliyun_oss/) | 19000 | OSS | session、loopback |
 | s3 | S3 | [s3](../protocols/s3/) | 19001 | S3 | session、loopback |
@@ -43,6 +44,7 @@
 | username | 用户名 | string | 是 | 是 |
 | password | 密码 | password | 是 | 否 |
 | database | 默认数据库 | string | 否 | 否 |
+| local_tls | 本地 TLS（临时证书）（enabled、disabled） | select | 否 | 否 |
 
 | 本地引用字段 | 默认环境变量 |
 | --- | --- |
@@ -50,6 +52,33 @@
 | port | DB_PORT |
 | username | DB_USERNAME |
 | password | DB_PASSWORD |
+
+## SSH
+
+使用密码或私钥。指纹留空时校验 known_hosts。默认允许终端、exec 和 SFTP，转发需指定目标。
+
+| 上游字段 | 说明 | 类型 | 必填 | 修改时需重新录入完整配置 |
+| --- | --- | --- | --- | --- |
+| host | 上游主机 | string | 是 | 是 |
+| port | 上游端口（默认 22） | port | 是 | 是 |
+| username | 用户名 | string | 是 | 是 |
+| password | 密码 | password | 否 | 否 |
+| fingerprint | 主机 SHA256 指纹 | string | 否 | 是 |
+| private_key | 私钥（PEM 或 Base64） | password | 否 | 否 |
+| passphrase | 私钥口令 | password | 否 | 否 |
+| certificate | SSH 用户证书 | password | 否 | 否 |
+| jump_hosts | 跳板机链（JSON 数组） | password | 否 | 是 |
+| shell | 交互终端（enabled、disabled） | select | 否 | 否 |
+| exec | 远程命令（enabled、disabled） | select | 否 | 否 |
+| sftp | 文件传输（enabled、disabled） | select | 否 | 否 |
+| forwards | 转发白名单（host:port）（最多 32 项） | host_list | 否 | 是 |
+
+| 本地引用字段 | 默认环境变量 |
+| --- | --- |
+| host | SSH_HOST |
+| port | SSH_PORT |
+| username | SSH_USERNAME |
+| password | SSH_PASSWORD |
 
 ## Trino
 
@@ -91,6 +120,8 @@ Endpoint 填写地域域名，使用 STS 时还需填写 token 和 RFC3339 到�
 | --- | --- |
 | endpoint | OSS_ENDPOINT |
 | bucket | OSS_BUCKET |
+| access_key_id | OSS_ACCESS_KEY_ID |
+| secret_access_key | OSS_SECRET_ACCESS_KEY |
 | session_token | OSS_SESSION_TOKEN |
 
 ## S3
@@ -111,6 +142,8 @@ Endpoint 填写地域域名，使用 STS 时还需填写 token 和 RFC3339 到�
 | --- | --- |
 | endpoint | S3_ENDPOINT |
 | bucket | S3_BUCKET |
+| access_key_id | S3_ACCESS_KEY_ID |
+| secret_access_key | S3_SECRET_ACCESS_KEY |
 | session_token | S3_SESSION_TOKEN |
 
 ## Kafka

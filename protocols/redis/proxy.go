@@ -128,6 +128,7 @@ func handle(w *core.Runtime, c net.Conn) {
 	}
 	args, user, pass, _, ok := firstCommand(first)
 	if !ok || !w.Sessions.Authorize(c, user, pass) {
+		w.AuthFailed(c)
 		w.Trace(c).Log("redis.local_auth_failed")
 		io.WriteString(c, "-NOAUTH local session required\r\n")
 		return
@@ -171,7 +172,12 @@ func forwardRedis(w *core.Runtime, c net.Conn, reader *bufio.Reader, up net.Conn
 			return
 		}
 	}
-	go func() { relayResponses(c, upstream); c.Close() }()
+	flow := w.Flow(c)
+	db := v["db"]
+	if db == "" {
+		db = "0"
+	}
+	go func() { relayFrames(c, upstream, flow); c.Close() }()
 	for {
 		if args != nil {
 			switch strings.ToUpper(args[0]) {
@@ -184,12 +190,29 @@ func forwardRedis(w *core.Runtime, c net.Conn, reader *bufio.Reader, up net.Conn
 					return
 				}
 			}
+			if flow.Enabled() {
+				op := strings.ToUpper(args[0])
+				params := make([]any, 0, len(args)-1)
+				for _, arg := range args[1:] {
+					params = append(params, arg)
+				}
+				if flow.OnOperation("redis.command", core.Fields{"db": db, "command": op, "args": params}) != nil {
+					return
+				}
+				if op == "SELECT" && len(args) == 2 {
+					db = args[1]
+				}
+			}
 			if sendCommand(writer, args...) != nil {
 				w.Trace(c).Log("redis.forward_failed")
 				return
 			}
 			if trace := w.Trace(c); trace.Enabled() {
-				trace.Log("redis.forward", "arguments", len(args)-1)
+				n := 0
+				for _, arg := range args {
+					n += len(arg)
+				}
+				trace.Log("redis.forward", "arguments", len(args)-1, "bytes", n)
 			}
 		}
 		var err error
@@ -239,14 +262,22 @@ func relaySimple(dst io.Writer, src *bufio.Reader) error {
 
 // Preserve response order, including push messages. Binary bodies must not be
 // parsed as RESP headers or rewritten if they happen to contain a redirect.
-func relayResponses(dst io.Writer, src *bufio.Reader) {
+func relayResponses(dst io.Writer, src *bufio.Reader) { relayFrames(dst, src, nil) }
+func relayFrames(dst io.Writer, src *bufio.Reader, flow *core.Flow) {
 	for {
 		kind, err := src.Peek(1)
 		if err != nil {
 			return
 		}
 		if kind[0] == '+' || kind[0] == '-' {
-			if relaySimple(dst, src) != nil {
+			out := dst
+			if flow != nil && flow.Enabled() && flow.Config().Responses {
+				out = &responseWriter{Writer: dst, flow: flow}
+			}
+			if relaySimple(out, src) != nil {
+				return
+			}
+			if tap, ok := out.(*responseWriter); ok && tap.flush() != nil {
 				return
 			}
 			continue
@@ -279,7 +310,32 @@ func relayResponses(dst io.Writer, src *bufio.Reader) {
 		if hide {
 			out = io.Discard
 		}
-		if _, err = io.WriteString(out, h+"\r\n"); err != nil {
+		if !hide && flow != nil && flow.Enabled() && flow.Config().Responses {
+			if bulk >= 0 {
+				cap := min(bulk, int64(flow.Config().MaxPayloadBytes+flow.Redactor.Lookahead+1))
+				prefix := make([]byte, cap)
+				if _, err := io.ReadFull(src, prefix); err != nil {
+					return
+				}
+				if flow.OnOperation("redis.response", core.Fields{"value": string(prefix), "bytes": bulk}) != nil {
+					return
+				}
+				if _, err = io.WriteString(out, h+"\r\n"); err != nil {
+					return
+				}
+				if _, err = out.Write(prefix); err != nil {
+					return
+				}
+				bulk -= cap
+			} else {
+				if flow.OnOperation("redis.response", core.Fields{"frame": h}) != nil {
+					return
+				}
+				if _, err = io.WriteString(out, h+"\r\n"); err != nil {
+					return
+				}
+			}
+		} else if _, err = io.WriteString(out, h+"\r\n"); err != nil {
 			return
 		}
 		if bulk >= 0 {
@@ -300,4 +356,45 @@ func relayResponses(dst io.Writer, src *bufio.Reader) {
 			}
 		}
 	}
+}
+
+// A long simple reply may straddle multiple bufio chunks. Accumulate only
+// its bounded prefix so credentials crossing a chunk are masked together.
+type responseWriter struct {
+	io.Writer
+	flow     *core.Flow
+	prefix   []byte
+	recorded bool
+}
+
+func (w *responseWriter) flush() error {
+	if w.recorded {
+		return nil
+	}
+	if err := w.flow.OnOperation("redis.response", core.Fields{"value": string(w.prefix)}); err != nil {
+		return err
+	}
+	w.recorded = true
+	_, err := w.Writer.Write(w.prefix)
+	w.prefix = nil
+	return err
+}
+func (w *responseWriter) Write(data []byte) (int, error) {
+	if w.recorded {
+		return w.Writer.Write(data)
+	}
+	limit := w.flow.Config().MaxPayloadBytes + w.flow.Redactor.Lookahead + 1
+	n := min(len(data), limit-len(w.prefix))
+	w.prefix = append(w.prefix, data[:n]...)
+	if len(w.prefix) < limit {
+		return n, nil
+	}
+	if err := w.flush(); err != nil {
+		return 0, err
+	}
+	if n == len(data) {
+		return n, nil
+	}
+	rest, err := w.Writer.Write(data[n:])
+	return n + rest, err
 }

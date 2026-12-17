@@ -24,6 +24,7 @@ const (
 // even highly escaped data cannot exceed the daemon's response budget.
 type DebugLog struct {
 	active            atomic.Pointer[debugSession]
+	windows           map[string]aggregate
 	mu                sync.Mutex
 	lines             [256]json.RawMessage
 	head, count, size int
@@ -104,6 +105,9 @@ func (d DebugCapture) Log(event string, fields ...any) {
 	if !d.Enabled() || !debugName(event) || len(fields)%2 != 0 {
 		return
 	}
+	if !d.Detail() && d.aggregate(event, fields) {
+		return
+	}
 	line := time.Now().AppendFormat(nil, "2006-01-02 15:04:05.000 ")
 	line = append(line, event...)
 	if d.conn != 0 {
@@ -181,6 +185,7 @@ func (l *DebugLog) reset(mode string) {
 		next = &debugSession{mode}
 	}
 	l.active.Store(next)
+	l.windows = make(map[string]aggregate)
 	for _, line := range l.lines[:] {
 		clear(line)
 	}
@@ -213,8 +218,75 @@ func (l *DebugLog) Command(command, kind string) ([]byte, error) {
 	for i := range lines {
 		lines[i] = l.lines[(l.head+i)%len(l.lines)]
 	}
+	// A burst can end before the next window begins. Include its live
+	// totals without appending duplicates to the ring on every poll.
+	remaining := debugLimit - 64 - l.size
+	for event, a := range l.windows {
+		if a.count < 2 || len(lines) >= len(l.lines) {
+			continue
+		}
+		line, _ := json.Marshal(fmt.Sprintf("%s %s.window count=%d bytes=%d errors=%d",
+			a.start.Format("2006-01-02 15:04:05.000"), event, a.count, a.bytes, a.errors))
+		if len(line)+1 <= remaining {
+			lines = append(lines, line)
+			remaining -= len(line) + 1
+		}
+	}
 	return json.Marshal(struct {
 		Mode  string            `json:"mode"`
 		Lines []json.RawMessage `json:"lines"`
 	}{mode, lines})
+}
+
+type aggregate struct {
+	start                time.Time
+	count, bytes, errors int64
+}
+
+// Keep the first event immediately visible. Aggregate routine traffic in a
+// worker-wide window, so short-lived HTTP connections cannot evict denials.
+func (d DebugCapture) aggregate(event string, fields []any) bool {
+	switch event {
+	case "redis.forward", "kafka.forward", "http.forward", "http.response", "object.forward", "object.response", "connection.open", "connection.close", "mysql.forward":
+	default:
+		return false
+	}
+	l := d.log
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !d.Enabled() {
+		return true
+	}
+	a := l.windows[event]
+	now := time.Now()
+	first := a.start.IsZero()
+	if first {
+		a.start = now
+	}
+	for i := 0; i < len(fields); i += 2 {
+		name, _ := fields[i].(string)
+		switch name {
+		case "bytes":
+			switch n := fields[i+1].(type) {
+			case int:
+				a.bytes += int64(max(n, 0))
+			case int64:
+				a.bytes += max(n, 0)
+			}
+		case "status":
+			if n, ok := fields[i+1].(int); ok && n >= 400 {
+				a.errors++
+			}
+		}
+	}
+	a.count++
+	if now.Sub(a.start) >= time.Second {
+		l.windows[event] = aggregate{start: now}
+		l.mu.Unlock()
+		d.Log(event+".window", "count", a.count, "bytes", a.bytes, "errors", a.errors)
+		l.mu.Lock()
+	} else {
+		l.windows[event] = a
+	}
+	return !first
 }

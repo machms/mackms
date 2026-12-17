@@ -401,6 +401,7 @@ func handle(w *core.Runtime, c net.Conn, address string, ports brokerSet) {
 	}
 	offered, allow := negotiate(versions.ApiKeys, w.Config.Access == "session")
 	if w.Config.Access == "session" && localKafkaAuth(w, c, offered) != nil {
+		w.AuthFailed(c)
 		w.Trace(c).Log("kafka.local_auth_failed")
 		return
 	}

@@ -32,6 +32,27 @@ var Protocols = map[string]Definition{
 			{Key: "username", Label: "用户名", LabelEN: "Username", Type: "string", Required: true},
 			{Key: "password", Label: "密码", LabelEN: "Password", Type: "password", Required: true},
 			{Key: "database", Label: "默认数据库", LabelEN: "Default Database", Type: "string", Required: false},
+			{Key: "local_tls", Label: "本地 TLS（临时证书）", LabelEN: "Local TLS (temporary certificate)", Type: "select", Required: false, Options: []string{"enabled", "disabled"}},
+		},
+	},
+	"ssh": {
+		Name: "SSH", EnvPrefix: "SSH", DefaultPort: 12222,
+		AccessModes: []string{"session", "loopback"},
+		LocalFields: []string{"host", "port", "username", "password"},
+		Fields: []Field{
+			{Key: "host", Label: "上游主机", LabelEN: "Upstream Host", Type: "string", Required: true},
+			{Key: "port", Label: "上游端口", LabelEN: "Upstream Port", Type: "port", Required: true, Default: "22"},
+			{Key: "username", Label: "用户名", LabelEN: "Username", Type: "string", Required: true},
+			{Key: "password", Label: "密码", LabelEN: "Password", Type: "password", Required: false},
+			{Key: "fingerprint", Label: "主机 SHA256 指纹", LabelEN: "Host SHA256 fingerprint", Type: "string", Required: false, Pattern: "SHA256:[A-Za-z0-9+/]{43}"},
+			{Key: "private_key", Label: "私钥（PEM 或 Base64）", LabelEN: "Private key (PEM or Base64)", Type: "password", Required: false},
+			{Key: "passphrase", Label: "私钥口令", LabelEN: "Key passphrase", Type: "password", Required: false},
+			{Key: "certificate", Label: "SSH 用户证书", LabelEN: "SSH user certificate", Type: "password", Required: false},
+			{Key: "jump_hosts", Label: "跳板机链（JSON 数组）", LabelEN: "Jump hosts (JSON array)", Type: "password", Required: false},
+			{Key: "shell", Label: "交互终端", LabelEN: "Interactive terminal", Type: "select", Required: false, Options: []string{"enabled", "disabled"}},
+			{Key: "exec", Label: "远程命令", LabelEN: "Remote commands", Type: "select", Required: false, Options: []string{"enabled", "disabled"}},
+			{Key: "sftp", Label: "文件传输", LabelEN: "File transfer", Type: "select", Required: false, Options: []string{"enabled", "disabled"}},
+			{Key: "forwards", Label: "转发白名单（host:port）", LabelEN: "Forward targets (host:port)", Type: "host_list", Required: false, MaxItems: 32},
 		},
 	},
 	"trino": {
@@ -51,7 +72,7 @@ var Protocols = map[string]Definition{
 	"aliyun-oss": {
 		Name: "阿里云 OSS", EnvPrefix: "OSS", DefaultPort: 19000,
 		AccessModes: []string{"session", "loopback"},
-		LocalFields: []string{"endpoint", "bucket", "session_token"},
+		LocalFields: []string{"endpoint", "bucket", "access_key_id", "secret_access_key", "session_token"},
 		Fields: []Field{
 			{Key: "endpoint", Label: "Endpoint", Type: "endpoint", Required: true, Pattern: "(?:https://)?oss-[a-z0-9-]+\\.aliyuncs\\.com/?"},
 			{Key: "region", Label: "区域", LabelEN: "Region", Type: "string", Required: true, Pattern: "[a-z0-9-]+"},
@@ -65,7 +86,7 @@ var Protocols = map[string]Definition{
 	"s3": {
 		Name: "S3", EnvPrefix: "S3", DefaultPort: 19001,
 		AccessModes: []string{"session", "loopback"},
-		LocalFields: []string{"endpoint", "bucket", "session_token"},
+		LocalFields: []string{"endpoint", "bucket", "access_key_id", "secret_access_key", "session_token"},
 		Fields: []Field{
 			{Key: "endpoint", Label: "Endpoint", Type: "endpoint", Required: true, Pattern: "(?:https://)?[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*(?::[0-9]{1,5})?/?"},
 			{Key: "region", Label: "区域", LabelEN: "Region", Type: "string", Required: true, Pattern: "[a-z0-9-]+"},

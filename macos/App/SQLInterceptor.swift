@@ -9,6 +9,10 @@ struct SQLInterceptor: Equatable {
   static let directory = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Application Support/MacKMS/Interceptors/trino", isDirectory: true)
 
+  static func folder(_ kind: String) -> URL {
+    directory.deletingLastPathComponent().appendingPathComponent(kind, isDirectory: true)
+  }
+
   static func valid(_ file: String) -> Bool {
     file.range(of: #"^[A-Za-z0-9_-]{1,64}\.py\z"#, options: .regularExpression) != nil
   }
@@ -42,7 +46,7 @@ struct SQLInterceptor: Equatable {
     return Snapshot(selection: Self(file: file, digest: digest), source: source)
   }
 
-  static func createDirectory() throws {
+  static func createDirectory(_ directory: URL = Self.directory) throws {
     try FileManager.default.createDirectory(
       at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     let fd = open(directory.path, O_DIRECTORY | O_NOFOLLOW_ANY | O_RDONLY)
@@ -71,6 +75,8 @@ struct SQLInterceptor: Equatable {
 
 struct SQLInterceptorPicker: View {
   @Binding var selected: SQLInterceptor?
+  var kind = "trino"
+  private var folder: URL { SQLInterceptor.folder(kind) }
   @State private var files: [String] = []
   @State private var changed = false
   @State private var issue: String?
@@ -85,20 +91,20 @@ struct SQLInterceptorPicker: View {
   }
 
   private func refresh() {
-    let paths = (try? FileManager.default.contentsOfDirectory(atPath: SQLInterceptor.directory.path)) ?? []
+    let paths = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
     files = paths.filter(SQLInterceptor.valid).sorted()
     changed = false
     update {
       if let selected {
         if !files.contains(selected.file) { files.append(selected.file) }
-        changed = try SQLInterceptor.read(selected.file) != selected
+        changed = try SQLInterceptor.read(selected.file, in: folder) != selected
       }
     }
   }
 
   private func choose(_ file: String) {
     update {
-      selected = file.isEmpty ? nil : try SQLInterceptor.read(file)
+      selected = file.isEmpty ? nil : try SQLInterceptor.read(file, in: folder)
       changed = false
     }
   }
@@ -111,7 +117,7 @@ struct SQLInterceptorPicker: View {
   }
 
   var body: some View {
-    Section(L("SQL 拦截", "SQL Interception")) {
+    Section(kind == "ssh" ? L("命令拦截","Command Interception") : L("SQL 拦截", "SQL Interception")) {
       Picker(L("Python 脚本", "Python Script"), selection: Binding(
         get: { selected?.file ?? "" }, set: choose
       )) {
@@ -119,18 +125,20 @@ struct SQLInterceptorPicker: View {
         ForEach(files, id: \.self) { Text($0).tag($0) }
       }
       HStack {
-        Menu(L("创建示例", "Create Example")) {
+        if kind == "trino" { Menu(L("创建示例", "Create Example")) {
           Button(L("只读查询", "Read Only")) { example("read_only.py") }
           Button(L("库表白名单", "Schema and Table Allowlist")) { example("allowlist.py") }
-        }.fixedSize()
+        }.fixedSize() }
         Button(L("打开脚本目录", "Open Folder")) {
           update {
-            try SQLInterceptor.createDirectory()
-            NSWorkspace.shared.open(SQLInterceptor.directory)
+            try SQLInterceptor.createDirectory(folder)
+            NSWorkspace.shared.open(folder)
           }
         }
-        Button("MCP…") { showMCP = true }
-          .help(L("用 Agent 编写和测试脚本", "Write and test scripts with your agent"))
+        if kind == "trino" {
+          Button("MCP…") { showMCP = true }
+            .help(L("用 Agent 编写和测试脚本", "Write and test scripts with your agent"))
+        }
         Spacer()
         Button(L("刷新", "Refresh"), action: refresh)
       }
@@ -142,13 +150,13 @@ struct SQLInterceptorPicker: View {
             Text(L("脚本已修改，请核对后重新载入。", "Script changed. Review it before reloading."))
               .foregroundStyle(.orange)
           } else {
-            Text(L("脚本可读取 SQL。解析或执行失败时拒绝请求。",
+            Text(kind == "ssh" ? L("脚本检查 exec 命令，执行失败时拒绝请求。","Scripts check exec requests and fail closed.") : L("脚本可读取 SQL。解析或执行失败时拒绝请求。",
                    "The script can read SQL. Parsing or script failures block the request."))
               .foregroundStyle(.secondary)
           }
           Spacer()
           Button(changed ? L("载入修改…", "Reload Changes…") : L("查看脚本", "View Script")) {
-            update { review = try SQLInterceptor.snapshot(selected.file) }
+            update { review = try SQLInterceptor.snapshot(selected.file, in: folder) }
           }
           .fixedSize()
         }

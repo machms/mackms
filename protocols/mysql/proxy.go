@@ -2,8 +2,9 @@ package mysql
 
 import (
 	"bytes"
+	"crypto/tls"
 	"errors"
-	"io"
+	"github.com/machms/mackms/protocols/internal/interceptor"
 	"net"
 	"slices"
 	"strings"
@@ -42,6 +43,7 @@ func (s *mysqlSession) GetCredential(name string) (server.Credential, bool, erro
 	return server.Credential{Passwords: []string{value}, AuthPluginName: mysql.AUTH_NATIVE_PASSWORD}, found, nil
 }
 func (s *mysqlSession) OnAuthFailure(*server.Conn, error) {
+	s.owner.AuthFailed(s.local)
 	s.owner.Trace(s.local).Log("mysql.local_auth_failed")
 }
 
@@ -97,12 +99,27 @@ func (s *mysqlSession) OnAuthSuccess(local *server.Conn) error {
 }
 
 func Start(w *core.Runtime, l net.Listener) error {
-	core.ServeTCP(l, func(c net.Conn) { handle(w, c) })
+	var localTLS *tls.Config
+	var policy *interceptor.Plugin
+	var err error
+	if w.Config.Values["local_tls"] == "enabled" {
+		localTLS, err = loopbackTLS()
+		if err != nil {
+			return err
+		}
+	}
+	if w.Config.Interceptor != "" {
+		policy, err = interceptor.Load("mysql", w.Config.Interceptor)
+		if err != nil || policy.SHA256() != w.Config.InterceptorSHA256 {
+			return errors.New("invalid MySQL interceptor")
+		}
+	}
+	core.ServeTCP(l, func(c net.Conn) { handle(w, c, localTLS, policy) })
 	return nil
 }
 
-func handle(w *core.Runtime, c net.Conn) {
-	localServer := server.NewServer("8.0.36-kms", mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, nil)
+func handle(w *core.Runtime, c net.Conn, localTLS *tls.Config, policy *interceptor.Plugin) {
+	localServer := server.NewServer("8.0.36-kms", mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, localTLS)
 	localServer.SetInitialStatus(mysql.SERVER_STATUS_AUTOCOMMIT)
 	localServer.SetCapability(mysql.CLIENT_FOUND_ROWS)
 	localServer.MaxAllowedPacket = 16 << 20
@@ -117,9 +134,8 @@ func handle(w *core.Runtime, c net.Conn) {
 	remote := session.remote.Conn.Conn
 	remote.SetDeadline(time.Time{})
 	c.SetDeadline(time.Time{})
-	// Handshakes are complete. Forward binary responses unchanged. Inspect
-	// only the command byte of reassembled requests, never SQL or result data.
-	go func() { io.Copy(c, remote); c.Close() }()
+	state := &statements{owner: session, flow: w.Flow(c), policy: policy, prepared: map[uint32]*preparedStmt{}}
+	go func() { state.relay(local.Conn.Conn, remote); c.Close() }()
 	up := session.remote.Conn
 	for {
 		local.ResetSequence()
@@ -138,6 +154,10 @@ func handle(w *core.Runtime, c net.Conn) {
 		default:
 			w.Trace(c).Log("mysql.command_rejected")
 			return // includes COM_CHANGE_USER and replication commands
+		}
+		if !state.before(msg.Bytes()[4:]) {
+			w.Trace(c).Log("mysql.command_rejected")
+			return
 		}
 		up.ResetSequence()
 		if up.WritePacket(msg.Bytes()) != nil {

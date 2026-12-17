@@ -26,6 +26,9 @@ type Grant struct {
 }
 
 type Profile struct {
+	Capture    *CaptureConfig
+	SSHHostKey []byte
+
 	Name, Version     string
 	HTTP              json.RawMessage
 	Bindings          map[string]string
@@ -45,9 +48,12 @@ type Profile struct {
 type StartFunc func(*Runtime, net.Listener) error
 
 type Runtime struct {
-	Config    Profile
-	Sessions  *session.Manager
-	Debug     DebugLog
+	Config                     Profile
+	Sessions                   *session.Manager
+	Debug                      DebugLog
+	recorder                   *recorder
+	authFailures, hostFailures atomic.Uint32
+
 	nextConn  atomic.Uint64
 	Roots     *x509.CertPool
 	Register  func(Grant) bool
@@ -55,6 +61,8 @@ type Runtime struct {
 	listeners []net.Listener
 	mu        sync.Mutex
 	closed    bool
+	prompt    *confirmation
+	promptSeq uint32
 	expiry    map[string]*time.Timer // nil timer for a grant with no expiry
 }
 
@@ -72,7 +80,7 @@ func Open(cfg Profile, start StartFunc) (*Runtime, error) {
 			return nil, errors.New("invalid bucket mode")
 		}
 	}
-	if (cfg.Interceptor == "") != (cfg.InterceptorSHA256 == "") || cfg.Interceptor != "" && cfg.Kind != "trino" {
+	if (cfg.Interceptor == "") != (cfg.InterceptorSHA256 == "") || cfg.Interceptor != "" && cfg.Kind != "trino" && cfg.Kind != "mysql" && cfg.Kind != "ssh" {
 		return nil, errors.New("invalid interceptor for protocol")
 	}
 	if cfg.Kind != "http" && (len(cfg.HTTP) != 0 && string(cfg.HTTP) != "null" || len(cfg.Bindings) != 0 || cfg.Socket != "" || cfg.Relay != "" || cfg.Router) {
@@ -84,6 +92,12 @@ func Open(cfg Profile, start StartFunc) (*Runtime, error) {
 	r := New(cfg)
 	var l net.Listener
 	var err error
+	if cfg.Capture != nil {
+		r.recorder, err = newRecorder(cfg)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if cfg.Kind == "http" && cfg.Socket != "" && !cfg.Router {
 		var socket net.Listener
 		socket, err = net.Listen("unix", cfg.Socket)
@@ -198,6 +212,9 @@ func (r *Runtime) Close() {
 		l.Close()
 	}
 	r.Sessions.Close()
+	if r.recorder != nil {
+		r.recorder.close()
+	}
 	if r.Revoked != nil {
 		r.Revoked("")
 	}
@@ -228,7 +245,7 @@ func (l *listener) Accept() (net.Conn, error) {
 		delay = 0
 		client := &connection{Conn: c, runtime: l.r, id: l.r.nextConn.Add(1), started: time.Now()}
 		if l.r.Sessions.Track(client) {
-			l.r.Trace(client).Log("connection.open")
+			l.r.OnSessionStart(client)
 			return client, nil
 		}
 		l.r.Debug.Log("connection.rejected")
@@ -254,7 +271,7 @@ func handshakeDeadline(c net.Conn) time.Time {
 func (c *connection) Close() error {
 	c.runtime.Sessions.Untrack(c)
 	if !c.closed.Swap(true) {
-		c.runtime.Trace(c).Log("connection.close", "elapsed_ms", time.Since(c.started).Milliseconds())
+		c.runtime.OnSessionEnd(c, time.Since(c.started))
 	}
 	return c.Conn.Close()
 }
