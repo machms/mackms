@@ -72,7 +72,7 @@ private struct CopyReferences: View {
 struct ProfileDetail: View {
   @EnvironmentObject private var model: Manager
   let original: EnvironmentProfile
-  @Binding var workspace: ProfileWorkspace
+  @ObservedObject var workspace: ProfileWorkspace
   @Binding var search: String
   let copy: (String) -> Void
   let allSecrets: () -> Void
@@ -103,9 +103,7 @@ struct ProfileDetail: View {
   }
   private func save() {
     guard dirty, problem == nil, !model.busy else { return }
-    let q = Request(
-      action: "save-environment", name: original.name, version: original.version, environment: draft)
-    Task { _ = await model.perform(q) }
+    Task { await workspace.save(original, using: model) }
   }
   private var header: some View {
     HStack {
@@ -191,6 +189,7 @@ struct ProfileDetail: View {
     Binding(
       get: { draft.mappings.first(where: { $0.id == row.id }) ?? row },
       set: { value in
+        guard model.connected, !model.locked, model.environments.contains(original) else { return }
         if let index = draft.mappings.firstIndex(where: { $0.id == row.id }) {
           draft.mappings[index] = value
         }
@@ -243,7 +242,10 @@ struct ProfileDetail: View {
 
   private var footer: some View {
     HStack {
-      if let problem {
+      if workspace.isSaving(original) {
+        ProgressView().controlSize(.small)
+        Text(L("正在保存映射…", "Saving mappings…")).foregroundStyle(.secondary)
+      } else if let problem {
         Text(problem).foregroundStyle(.secondary).font(.callout).lineLimit(2).help(problem)
       } else if dirty {
         Text(L("有未保存的修改", "Unsaved changes")).foregroundStyle(.orange)
@@ -258,14 +260,25 @@ struct ProfileDetail: View {
       Spacer(minLength: 4)
       Button(L("取消", "Cancel")) { draft = original }.disabled(!dirty)
       Button(L("保存", "Save"), action: save).buttonStyle(.borderedProminent)
-        .disabled(!dirty || problem != nil)
+        .disabled(!dirty || problem != nil || workspace.saveInProgress)
     }.padding(.horizontal, 20).padding(.vertical, 13)
   }
 
-  var body: some View {
+  @ViewBuilder var body: some View {
+    if let conflict = workspace.conflict(for: original), !workspace.isSaving(original) {
+      MappingConflict(current: original, draft: conflict) { useDraft in
+        guard model.environments.contains(original), model.connected, !model.locked else { return }
+        workspace.resolve(conflict, against: original, useDraft: useDraft)
+      }.disabled(model.busy)
+    } else {
+      editor.disabled(model.busy || workspace.isSaving(original))
+    }
+  }
+
+  private var editor: some View {
     let local = workspace.entries(in: draft, from: entries)
     let matches = draft.mappings.filter { $0.id == focused || $0.matches(search) }
-    VStack(spacing: 0) {
+    return VStack(spacing: 0) {
       header
       Divider()
       ScrollViewReader { reader in
@@ -278,9 +291,55 @@ struct ProfileDetail: View {
       }
       Divider()
       footer
-    }.disabled(model.busy)
-      .sheet(item: $source) { entry in
-        MappingSheet(profile: draft, entries: entries, source: entry, add: append)
+    }.sheet(item: $source) { entry in
+      MappingSheet(profile: draft, entries: entries, source: entry, add: append)
+    }
+  }
+}
+
+private struct MappingConflict: View {
+  let current: EnvironmentProfile
+  let draft: EnvironmentProfile
+  let resolve: (Bool) -> Void
+  @State private var discarding = false
+
+  private func list(_ title: String, _ profile: EnvironmentProfile) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text(title).font(.headline)
+      if profile.mappings.isEmpty { Text(L("暂无映射", "No mappings yet")).foregroundStyle(.secondary) }
+      ForEach(profile.mappings) { row in
+        Text("\(row.variable) ← \(row.reference)")
+          .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
+      .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text(current.name).font(.title2.bold()).lineLimit(1).truncationMode(.middle)
+      Label(L("此 Profile 已在别处更新", "This profile changed elsewhere"),
+            systemImage: "exclamationmark.triangle").font(.headline)
+      ScrollView {
+        VStack(alignment: .leading, spacing: 12) {
+          Text(L("请对比两份映射。继续编辑会保留草稿中的映射，保存前不会改动最新版本。",
+                 "Compare both versions. You can keep editing the draft without changing the latest version until you save."))
+            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+          list(L("未保存的草稿", "Unsaved Draft"), draft)
+          list(L("最新版本", "Latest Version"), current)
+        }
+      }
+      HStack {
+        Spacer()
+        Button(L("放弃草稿…", "Discard Draft…"), role: .destructive) { discarding = true }
+        Button(L("继续编辑草稿", "Continue Editing Draft")) { resolve(true) }.buttonStyle(.borderedProminent)
+      }
+    }.padding(20)
+      .alert(L("放弃未保存的映射并使用最新版本？", "Discard unsaved mappings and use the latest version?"),
+             isPresented: $discarding) {
+        Button(L("取消", "Cancel"), role: .cancel) {}
+        Button(L("放弃草稿", "Discard Draft"), role: .destructive) { resolve(false) }
       }
   }
 }

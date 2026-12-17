@@ -82,6 +82,8 @@ mkms run --env BILLING_TOKEN=kms://dev/billing/token -- \
 3. 点「引用已有」，选 `dev/billing` 和 `token`，变量名填 `BILLING_TOKEN`，点「添加映射」。重复操作，将 `dev/maps` 的 `api_key` 映射到 `MAPS_API_KEY`。
 4. 核对两行映射，点右下角「保存」并验证。切换 Profile 可以保留各自的映射草稿。「取消」只撤销未保存的映射修改，已经保存的密钥会保留。
 
+若同一 Profile 在别处更新，先对比「未保存的草稿」和「最新版本」。可以放弃草稿，也可以继续编辑草稿，确认映射后再保存。草稿只在当前窗口内保留，锁定或失联时会清空。
+
 ![orders-dev 将两个条目的字段映射到 BILLING_TOKEN 和 MAPS_API_KEY，底部可复制命令](screenshots/profile.png)
 
 **在项目下新建密钥**时，直接在 Profile 右侧点「新增密钥」。例如在 `orders-dev` 下输入 `database`，默认路径为 `orders-dev/database`。前缀可以改写或清空。要把字段传入程序，仍需添加并保存映射。跨前缀的映射会标注「引用」。重命名或删除 Profile 都会保留原密钥及其路径，可在「全部密钥」中找到。

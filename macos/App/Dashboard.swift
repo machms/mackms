@@ -30,11 +30,9 @@ private struct Confirmation: Identifiable {
 
 struct Dashboard: View {
   @EnvironmentObject private var model: Manager
-  @State private var selection: DashboardSelection
-  @State private var proxyTarget = UUID()
-  @State private var search = ""
+  @State private var navigation: DashboardNavigation
   @State private var lastProfile: String?
-  @State private var workspace = ProfileWorkspace()
+  @StateObject private var workspace = ProfileWorkspace()
   @State private var profileName: ProfileNameEdit?
   @State private var edit: EditItem?
   @State private var connection: Summary?
@@ -45,8 +43,10 @@ struct Dashboard: View {
   @State private var copied: String?
   @State private var clearCopy: Task<Void, Never>?
   init(selection: DashboardSelection = .active) {
-    _selection = State(initialValue: selection)
+    _navigation = State(initialValue: DashboardNavigation(selection: selection))
   }
+  private var selection: DashboardSelection { navigation.selection }
+  private var search: String { navigation.search }
   private var current: Page { selection.page }
   private var selectedProfile: EnvironmentProfile? {
     guard case .profile(let name) = selection else { return nil }
@@ -126,17 +126,14 @@ struct Dashboard: View {
     diagnostics = nil
     clearCopy?.cancel()
     copied = nil
-    search = ""
     profileName = nil
-    workspace = ProfileWorkspace()
+    workspace.reset()
     lastProfile = nil
-    if current != .active { selection = current == .secrets ? .secrets : .proxies }
+    navigation = DashboardNavigation(selection: current == .active ? .active : current == .secrets ? .secrets : .proxies)
   }
   private func select(_ item: DashboardSelection) {
-    search = ""
     if case .profile(let name) = item { lastProfile = name }
-    if item.alias != nil { proxyTarget = UUID() }
-    selection = item
+    navigation.select(item)
   }
   var body: some View {
     NavigationSplitView {
@@ -144,7 +141,8 @@ struct Dashboard: View {
         selection: selection, available: available, serviceLabel: serviceLabel,
         groups: ProxyGroup.groups(proxyRows, filtering: searchingProxies),
         filtering: searchingProxies, select: select,
-        addProfile: { profileName = ProfileNameEdit(original: nil) }
+        addProfile: { profileName = ProfileNameEdit(original: nil) },
+        collapsed: $navigation.collapsed, proxyTarget: navigation.proxyTarget
       ).navigationSplitViewColumnWidth(min: 200, ideal: 232, max: 340)
     } detail: {
       VStack(spacing: 0) {
@@ -196,7 +194,7 @@ struct Dashboard: View {
           }
           .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-          content.searchable(text: $search, prompt: searchHint)
+          content.searchable(text: $navigation.search, prompt: searchHint)
         }
       }.navigationTitle(current.title)
         .toolbar {
@@ -215,10 +213,10 @@ struct Dashboard: View {
     .onChange(of: model.environments) { profiles in
       workspace.reconcile(profiles)
       if !profiles.contains(where: { $0.name == lastProfile }) { lastProfile = nil }
-      selection = selection.resolved(entries: model.profiles, profiles: profiles)
+      navigation.selection = selection.resolved(entries: model.profiles, profiles: profiles)
     }
     .onChange(of: model.profiles.map(\.version)) { _ in
-      selection = selection.resolved(entries: model.profiles, profiles: model.environments)
+      navigation.selection = selection.resolved(entries: model.profiles, profiles: model.environments)
     }
     .onChange(of: model.serviceChange) { if $0 != pendingServiceChange { pendingServiceChange = nil } }
     .onReceive(
@@ -330,13 +328,16 @@ struct Dashboard: View {
     guard available else { return }
     edit = EditItem(original: nil, kind: "")
   }
-  private func didSave(_ kind: String, _ name: String) {
-    guard available else { return }
-    if kind == "env" {
-      search = ""
-      if let profile = selectedProfile { workspace.include(name, in: profile) }
-    } else if current == .proxies {
-      select(.proxy(kind, name))
+  private var didSave: (String, String) -> Void {
+    let openedAt = navigation.revision
+    return { kind, name in
+      guard available else { return }
+      if kind == "env" {
+        navigation.search = ""
+        if let profile = selectedProfile { workspace.include(name, in: profile) }
+      } else {
+        navigation.createdProxy(kind, name, openedAt: openedAt)
+      }
     }
   }
   private func addProxy(_ kind: String?) {
@@ -412,7 +413,7 @@ struct Dashboard: View {
     case .secrets:
       if let profile = selectedProfile {
         ProfileDetail(
-          original: profile, workspace: $workspace, search: $search, copy: copy,
+          original: profile, workspace: workspace, search: $navigation.search, copy: copy,
           allSecrets: { select(.secrets) },
           edit: { edit = $0 },
           rename: { profileName = ProfileNameEdit(original: profile) },
@@ -492,7 +493,7 @@ struct Dashboard: View {
             }.padding(10)
           }
           .onAppear { if let name = selection.alias { reader.scrollTo(name) } }
-          .onChange(of: proxyTarget) { _ in
+          .onChange(of: navigation.proxyTarget) { _ in
             if let name = selection.alias { reader.scrollTo(name) }
           }
           .onChange(of: searchingProxies) { if !$0, let name = selection.alias { reader.scrollTo(name) } }

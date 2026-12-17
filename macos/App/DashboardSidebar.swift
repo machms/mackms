@@ -34,6 +34,36 @@ enum DashboardSelection: Hashable {
   }
 }
 
+struct DashboardNavigation {
+  var selection: DashboardSelection {
+    didSet { if selection != oldValue { revision = UUID() } }
+  }
+  var search = "" {
+    didSet { if search != oldValue { revision = UUID() } }
+  }
+  var collapsed = Set<String>()
+  private(set) var revision = UUID()
+  private(set) var proxyTarget = UUID()
+
+  init(selection: DashboardSelection) { self.selection = selection }
+
+  mutating func select(_ item: DashboardSelection) {
+    search = ""
+    selection = item
+    if let kind = item.kind {
+      // Selecting a search result also reveals an already selected alias.
+      collapsed.remove(kind)
+      proxyTarget = UUID()
+    }
+  }
+
+  mutating func createdProxy(_ kind: String, _ name: String, openedAt revision: UUID) {
+    // A standalone HTTP editor may finish after the user has moved on.
+    guard selection.page == .proxies, self.revision == revision else { return }
+    select(.proxy(kind, name))
+  }
+}
+
 struct ProxyGroup: Identifiable {
   let id: String
   let rows: [Summary]
@@ -61,7 +91,8 @@ struct DashboardSidebar: View {
   let addProfile: () -> Void
   @State private var profilesOpen = true
   @State private var proxiesOpen = true
-  @State private var collapsed = Set<String>()
+  @Binding var collapsed: Set<String>
+  let proxyTarget: UUID
   @State private var searchCollapsed = Set<String>()
 
   private var closedGroups: Set<String> {
@@ -154,10 +185,7 @@ struct DashboardSidebar: View {
       disclosure(group.title, open: open) {
         if open { closedGroups.insert(group.id) } else { closedGroups.remove(group.id) }
       }
-      Button {
-        collapsed.remove(group.id)
-        select(item)
-      } label: {
+      Button { select(item) } label: {
         HStack(spacing: 8) {
           Image(systemName: proxySpecs[group.id]?.icon ?? "network")
             .foregroundStyle(secondary).frame(width: 17)
@@ -204,12 +232,9 @@ struct DashboardSidebar: View {
           }
         }
       }.onAppear { reader.scrollTo(selection) }
-        .onChange(of: selection) { reader.scrollTo($0) }
+        .onChange(of: proxyTarget) { _ in reader.scrollTo(selection) }
         .onChange(of: filtering) { active in
           if !active { reader.scrollTo(selection) }
-        }
-        .onChange(of: selection.kind.map(collapsed.contains)) { closed in
-          if closed == false { reader.scrollTo(selection) }
         }
     }
   }
@@ -232,10 +257,10 @@ struct DashboardSidebar: View {
       .foregroundStyle(ink.opacity(0.86))
       .background(ink.opacity(0.035))
       .onChange(of: filtering) { if $0 { proxiesOpen = true } else { searchCollapsed.removeAll() } }
+      .onChange(of: proxyTarget) { _ in proxiesOpen = true }
       .onChange(of: selection) { item in
         if case .profile = item { profilesOpen = true }
         if item.page == .proxies { proxiesOpen = true }
-        if let kind = item.kind { collapsed.remove(kind) }
       }
   }
 }
