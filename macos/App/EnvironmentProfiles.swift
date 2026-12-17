@@ -1,159 +1,286 @@
 import SwiftUI
 
-struct EnvironmentProfiles: View {
+struct SecretLibrary: View {
   @EnvironmentObject private var model: Manager
+  let search: String
+  let lastProfile: String?
+  let select: (String) -> Void
   let copy: (String) -> Void
-  @State private var original: EnvironmentProfile?
-  @State private var draft = EnvironmentProfile(name: "", mappings: [])
-  @State private var editingName = false
-  @State private var removing = false
-  @State private var savedDrafts = [String: EnvironmentProfile]()
-  private var entries: [Summary] { model.profiles.filter { $0.kind == "env" } }
-  private var problem: String? {
-    if draft.name.isEmpty { return L("请填写配置名。", "Enter a profile name.") }
-    if model.environments.contains(where: { $0.name == draft.name && $0.name != original?.name }) {
-      return L("配置名已存在。", "This profile name is already in use.")
+  let edit: (EditItem) -> Void
+  let remove: (Summary) -> Void
+
+  var body: some View {
+    let entries = model.profiles.filter { $0.kind == "env" && $0.matchesSecret(search) }
+    VStack(spacing: 0) {
+      HStack {
+        Text(L("全部密钥", "All Secrets")).font(.title2.bold())
+        Text(String(entries.count)).foregroundStyle(.secondary)
+        Spacer()
+        if let lastProfile {
+          Button(L("返回 Profile", "Back to Profile")) { select(lastProfile) }.help(lastProfile)
+        }
+        Button { edit(EditItem(original: nil, kind: "env")) } label: {
+          Label(L("新增密钥", "New Secret"), systemImage: "plus")
+        }.buttonStyle(.borderedProminent).disabled(model.busy)
+      }.padding()
+      Divider()
+      if entries.isEmpty {
+        Text(search.isEmpty ? L("暂无密钥条目", "No secrets yet") : L("没有匹配的密钥", "No matching secrets"))
+          .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else {
+        List(entries) { entry in
+          let used = model.environments.filter { $0.mappings.contains { $0.path == entry.name } }
+          HStack(spacing: 12) {
+            Image(systemName: "key").font(.title2).foregroundStyle(.tint)
+            VStack(alignment: .leading, spacing: 5) {
+              Text(entry.name).font(.headline).lineLimit(1).truncationMode(.middle).help(entry.name)
+              Text(entry.fields.joined(separator: " · ")).foregroundStyle(.secondary)
+              if used.isEmpty {
+                Text(L("未关联 Profile", "Not mapped to a profile")).font(.caption).foregroundStyle(.secondary)
+              } else {
+                Menu(L("\(used.count) 个 Profile", "Profiles (\(used.count))")) {
+                  ForEach(used) { profile in Button(profile.name) { select(profile.name) } }
+                }.menuStyle(.borderlessButton).fixedSize()
+              }
+            }
+            Spacer()
+            CopyReferences(entry: entry, copy: copy)
+            Button(L("编辑", "Edit")) { edit(EditItem(original: entry, kind: "env")) }
+            Button(role: .destructive) { remove(entry) } label: {
+              Label(L("删除", "Delete"), systemImage: "trash").labelStyle(.iconOnly)
+            }
+          }.padding(.vertical, 9)
+        }
+      }
     }
+  }
+}
+
+private struct CopyReferences: View {
+  let entry: Summary
+  let copy: (String) -> Void
+
+  var body: some View {
+    Menu(L("复制引用", "Copy Reference")) {
+      ForEach(entry.fields, id: \.self) { key in
+        Button(key) { copy("kms://\(entry.name)/\(key)") }
+      }
+    }.fixedSize()
+  }
+}
+
+struct ProfileDetail: View {
+  @EnvironmentObject private var model: Manager
+  let original: EnvironmentProfile
+  @Binding var workspace: ProfileWorkspace
+  @Binding var search: String
+  let copy: (String) -> Void
+  let allSecrets: () -> Void
+  let edit: (EditItem) -> Void
+  let rename: () -> Void
+  let remove: () -> Void
+  @State private var source: Summary?
+  @State private var scrollTo: UUID?
+  @FocusState private var focused: UUID?
+
+  private var draft: EnvironmentProfile {
+    get { workspace[original] }
+    nonmutating set { workspace[original] = newValue }
+  }
+  private var entries: [Summary] { model.profiles.filter { $0.kind == "env" } }
+  private var dirty: Bool { draft != original }
+  private var problem: String? {
     do { _ = try draft.references(entries: entries) } catch {
       return (error as? Failure)?.message ?? L("请检查映射。", "Check the variable mappings.")
     }
     return nil
   }
-
-  private func newRow() -> EnvironmentMapping {
-    EnvironmentMapping(path: entries.first?.name ?? "", field: entries.first?.fields.first ?? "")
+  private func append(_ row: EnvironmentMapping) {
+    search = ""
+    draft.mappings.append(row)
+    scrollTo = row.id
+    if row.variable.isEmpty { focused = row.id }
   }
-  private func load(_ profile: EnvironmentProfile?) {
-    original = profile
-    editingName = profile == nil
-    if let profile {
-      draft = savedDrafts[profile.version] ?? profile
-    } else {
-      draft = EnvironmentProfile(name: "", mappings: [newRow()])
-    }
-  }
-  private func update(_ remove: Bool = false) {
+  private func save() {
+    guard dirty, problem == nil, !model.busy else { return }
     let q = Request(
-      action: remove ? "remove-environment" : "save-environment",
-      name: original?.name, version: original?.version, environment: remove ? nil : draft)
-    Task {
-      guard await model.perform(q) else { return }
-      if let original { savedDrafts[original.version] = nil }
-      load(
-        remove
-          ? model.environments.first : model.environments.first { $0.name == q.environment?.name })
-    }
+      action: "save-environment", name: original.name, version: original.version, environment: draft)
+    Task { _ = await model.perform(q) }
   }
-  var body: some View {
-    VStack(alignment: .leading, spacing: 16) {
+  private var header: some View {
+    HStack {
+      VStack(alignment: .leading, spacing: 4) {
+        Text(original.name).font(.title2.bold()).lineLimit(1).truncationMode(.middle).help(original.name)
+        HStack(spacing: 8) {
+          Text(L("默认前缀", "Default prefix")).fixedSize()
+          Text(original.name + "/").monospaced().lineLimit(1).truncationMode(.middle)
+        }.font(.callout).foregroundStyle(.secondary)
+      }
+      Spacer()
+      Button(action: allSecrets) {
+        Label(L("全部密钥", "All Secrets"), systemImage: "archivebox")
+      }
+      Menu {
+        Button(L("重命名 Profile", "Rename Profile"), action: rename).disabled(dirty)
+          .help(L("请先保存或取消映射修改。", "Save or cancel mapping changes first."))
+        Button(L("删除 Profile…", "Delete Profile…"), role: .destructive, action: remove)
+      } label: {
+        Label(L("管理 Profile", "Manage Profile"), systemImage: "ellipsis").labelStyle(.iconOnly)
+      }.menuIndicator(.hidden).fixedSize().disabled(model.busy)
+    }.padding(.horizontal, 20).padding(.vertical, 14)
+  }
+
+  private func sourceRow(_ entry: Summary, referenced: Bool) -> some View {
+    HStack(spacing: 10) {
+      Image(systemName: "key").foregroundStyle(.tint)
+      Text(entry.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle).help(entry.name)
+      if referenced && !original.contains(entry.name) {
+        Label(L("引用", "Linked"), systemImage: "link").font(.caption)
+          .foregroundStyle(.tint).fixedSize()
+      }
+      Spacer(minLength: 4)
+      let keys = entry.fields.joined(separator: " · ")
+      Text(keys).font(.system(.callout, design: .monospaced)).foregroundStyle(.secondary)
+        .lineLimit(1).help(keys)
+      Menu {
+        Button(L("添加映射", "Add Mapping")) { source = entry }
+        CopyReferences(entry: entry, copy: copy)
+        Button(L("编辑密钥", "Edit Secret")) { edit(EditItem(original: entry, kind: "env")) }
+      } label: {
+        Label(L("管理条目", "Manage Secret"), systemImage: "ellipsis").labelStyle(.iconOnly)
+      }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+    }.padding(.horizontal, 12).frame(minHeight: 39)
+  }
+
+  private func sources(_ local: [Summary], _ matches: [EnvironmentMapping]) -> some View {
+    let paths = Set(matches.map(\.path))
+    let visible = local.filter { $0.matchesSecret(search) || paths.contains($0.name) }
+    let linked = Set(draft.mappings.map(\.path))
+    return VStack(alignment: .leading, spacing: 9) {
       HStack {
-        Text(L("配置名", "Profile Name"))
-        if editingName {
-          TextField(L("例如 orders-dev", "e.g. orders-dev"), text: $draft.name).frame(maxWidth: 240)
-        } else {
-          Picker(
-            L("配置名", "Profile Name"),
-            selection: Binding(
-              get: { original?.name ?? "" },
-              set: { name in
-                if let original { savedDrafts[original.version] = draft }
-                load(model.environments.first { $0.name == name })
-              })
-          ) {
-            ForEach(model.environments) { Text($0.name).tag($0.name) }
-          }.labelsHidden().frame(maxWidth: 220)
-          Button(L("重命名", "Rename")) { editingName = true }.buttonStyle(.link)
-        }
+        Text(L("密钥条目", "Secrets")).font(.headline)
+        Text(String(visible.count)).foregroundStyle(.secondary)
         Spacer()
         Button {
-          load(nil)
+          source = entries.first { !original.contains($0.name) && !linked.contains($0.name) } ?? entries.first
         } label: {
-          Label(L("新增配置", "New Profile"), systemImage: "plus")
-        }
-        .disabled(editingName || draft != original)
+          Label(L("引用已有", "Use Existing"), systemImage: "link")
+        }.buttonStyle(.link).disabled(entries.isEmpty)
+        Button {
+          edit(EditItem(original: nil, kind: "env", defaultPrefix: original.name))
+        } label: {
+          Label(L("新增密钥", "New Secret"), systemImage: "plus")
+        }.buttonStyle(.borderedProminent)
       }
+      if visible.isEmpty {
+        Text(search.isEmpty ? L("暂无密钥条目", "No secrets yet") : L("没有匹配的密钥", "No matching secrets"))
+          .foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 38)
+      } else {
+        LazyVStack(spacing: 0) {
+          ForEach(visible) { entry in
+            if entry.name != visible.first?.name { Divider().padding(.horizontal, 12) }
+            sourceRow(entry, referenced: linked.contains(entry.name))
+          }
+        }.background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+          .overlay(RoundedRectangle(cornerRadius: 10).stroke(.separator))
+      }
+    }
+  }
+
+  private func mappingBinding(_ row: EnvironmentMapping) -> Binding<EnvironmentMapping> {
+    Binding(
+      get: { draft.mappings.first(where: { $0.id == row.id }) ?? row },
+      set: { value in
+        if let index = draft.mappings.firstIndex(where: { $0.id == row.id }) {
+          draft.mappings[index] = value
+        }
+      })
+  }
+  private func mappings(_ local: [Summary], _ matches: [EnvironmentMapping]) -> some View {
+    let localNames = Set(local.map(\.name))
+    let choices = local + entries.filter { !localNames.contains($0.name) }
+    return VStack(alignment: .leading, spacing: 10) {
       HStack {
         Text(L("环境变量映射", "Environment Variable Mappings")).font(.headline)
+        Text(String(matches.count)).foregroundStyle(.secondary)
         Spacer()
-        Button(L("添加映射", "Add Mapping")) { draft.mappings.append(newRow()) }.disabled(entries.isEmpty)
+        Button {
+          let used = Set(draft.mappings.map(\.path))
+          if let entry = local.first(where: { !used.contains($0.name) }) ?? choices.first {
+            append(EnvironmentMapping(path: entry.name, field: entry.fields.first ?? ""))
+          }
+        } label: {
+          Label(L("添加映射", "Add Mapping"), systemImage: "plus")
+        }.disabled(choices.isEmpty)
       }
-      if entries.isEmpty {
-        Text(L("请先在「密钥条目」中添加可注入的字段。", "Add a field to a secret in Secret Entries first.")).foregroundStyle(
-          .secondary)
-      }
-      ScrollView {
-        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 10) {
+      if matches.isEmpty {
+        Text(search.isEmpty ? L("暂无映射", "No mappings yet") : L("没有匹配的映射", "No matching mappings"))
+          .foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 38)
+      } else {
+        Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 9) {
           GridRow {
-            Text(L("条目路径", "Secret Path"))
+            Text(L("密钥条目", "Secret"))
             Text(L("字段", "Field"))
+            Color.clear.frame(width: 16, height: 1)
             Text(L("环境变量名", "Environment Variable"))
-          }.foregroundStyle(.secondary)
-          ForEach($draft.mappings) { $row in
+            Color.clear.frame(width: 18, height: 1)
+          }.font(.callout).foregroundStyle(.secondary)
+          ForEach(matches) { row in
             GridRow {
-              Picker(
-                L("条目路径", "Secret Path"),
-                selection: Binding(
-                  get: { row.path },
-                  set: { path in
-                    row.path = path
-                    row.field = entries.first { $0.name == path }?.fields.first ?? ""
-                  })
-              ) {
-                if !entries.contains(where: { $0.name == row.path }) {
-                  Text(row.path.isEmpty ? L("请选择", "Select") : L("\(row.path)（缺失）", "\(row.path) (missing)"))
-                    .tag(row.path)
-                }
-                ForEach(entries) { Text($0.name).tag($0.name) }
-              }.labelsHidden()
-              let fields = entries.first { $0.name == row.path }?.fields ?? []
-              Picker(L("字段", "Field"), selection: $row.field) {
-                if !fields.contains(row.field) {
-                  Text(
-                    row.field.isEmpty ? L("请选择", "Select") : L("\(row.field)（缺失）", "\(row.field) (missing)")
-                  ).tag(row.field)
-                }
-                ForEach(fields, id: \.self) { Text($0).tag($0) }
-              }.labelsHidden()
-              TextField(L("环境变量名", "Environment Variable"), text: $row.variable).monospaced()
+              MappingFields(row: mappingBinding(row), entries: choices, localCount: local.count,
+                            variableFocus: $focused).labelsHidden()
               Button {
-                let id = row.id
-                draft.mappings.removeAll { $0.id == id }
+                draft.mappings.removeAll { $0.id == row.id }
               } label: {
                 Label(L("移除映射", "Remove Mapping"), systemImage: "minus.circle").labelStyle(.iconOnly)
-              }.buttonStyle(.plain)
-            }
+              }.buttonStyle(.plain).foregroundStyle(.secondary)
+            }.id(row.id)
           }
         }
       }
-      Text(L("命令行示例", "CLI Example")).font(.headline)
-      HStack {
-        Text(problem == nil ? draft.command : "—").monospaced().textSelection(.enabled)
-        Spacer()
-        Button(L("复制命令", "Copy Command")) { copy(draft.command) }.disabled(problem != nil)
-      }.padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+    }
+  }
+
+  private var footer: some View {
+    HStack {
+      if let problem {
+        Text(problem).foregroundStyle(.secondary).font(.callout).lineLimit(2).help(problem)
+      } else if dirty {
+        Text(L("有未保存的修改", "Unsaved changes")).foregroundStyle(.orange)
+      } else {
+        Image(systemName: "terminal").foregroundStyle(.secondary)
+        Text(original.command).font(.system(.callout, design: .monospaced))
+          .lineLimit(1).truncationMode(.middle).help(original.command).textSelection(.enabled)
+        Button { copy(original.command) } label: {
+          Label(L("复制命令", "Copy Command"), systemImage: "doc.on.doc").labelStyle(.iconOnly)
+        }.help(L("复制命令", "Copy Command"))
+      }
+      Spacer(minLength: 4)
+      Button(L("取消", "Cancel")) { draft = original }.disabled(!dirty)
+      Button(L("保存", "Save"), action: save).buttonStyle(.borderedProminent)
+        .disabled(!dirty || problem != nil)
+    }.padding(.horizontal, 20).padding(.vertical, 13)
+  }
+
+  var body: some View {
+    let local = workspace.entries(in: draft, from: entries)
+    let matches = draft.mappings.filter { $0.id == focused || $0.matches(search) }
+    VStack(spacing: 0) {
+      header
       Divider()
-      HStack {
-        if let problem {
-          Text(problem).font(.callout).foregroundStyle(.red)
-        } else if draft != original {
-          Text(L("有未保存的修改", "Unsaved changes")).foregroundStyle(.orange)
-        }
-        Spacer()
-        if original != nil {
-          Button(L("删除", "Delete"), role: .destructive) { removing = true }
-            .confirmationDialog(
-              L("删除环境配置？密钥条目会保留。", "Delete this profile? Your secrets will be kept."), isPresented: $removing
-            ) {
-              Button(L("删除配置", "Delete Profile"), role: .destructive) { update(true) }
-            }
-        }
-        Button(L("取消", "Cancel")) {
-          if let original { savedDrafts[original.version] = nil }
-          load(model.environments.first { $0.name == original?.name } ?? model.environments.first)
-        }
-        Button(L("保存", "Save")) { update() }.buttonStyle(.borderedProminent)
-          .disabled(problem != nil || draft == original)
-      }.disabled(model.busy)
-    }.padding().onAppear { load(model.environments.first) }
+      ScrollViewReader { reader in
+        ScrollView {
+          VStack(alignment: .leading, spacing: 20) {
+            sources(local, matches)
+            mappings(local, matches)
+          }.padding(18)
+        }.onChange(of: scrollTo) { if let id = $0 { reader.scrollTo(id) } }
+      }
+      Divider()
+      footer
+    }.disabled(model.busy)
+      .sheet(item: $source) { entry in
+        MappingSheet(profile: draft, entries: entries, source: entry, add: append)
+      }
   }
 }

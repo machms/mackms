@@ -28,7 +28,7 @@ enum ProxyDuration: CaseIterable {
 
 struct RenameProxySheet: View {
   let proxy: Summary
-  let onRenamed: () -> Void
+  let onRenamed: (String) -> Void
   @EnvironmentObject private var model: Manager
   @Environment(\.dismiss) private var dismiss
   @State private var name: String
@@ -36,7 +36,7 @@ struct RenameProxySheet: View {
   @State private var failure: String?
   @FocusState private var focused: Bool
 
-  init(proxy: Summary, onRenamed: @escaping () -> Void = {}) {
+  init(proxy: Summary, onRenamed: @escaping (String) -> Void = { _ in }) {
     self.proxy = proxy
     self.onRenamed = onRenamed
     _name = State(initialValue: proxy.name)
@@ -57,7 +57,7 @@ struct RenameProxySheet: View {
     Task {
       defer { saving = false }
       if await model.perform(request) {
-        onRenamed()
+        onRenamed(request.newName ?? proxy.name)
         dismiss()
       } else {
         failure = model.failure

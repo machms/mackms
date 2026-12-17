@@ -16,7 +16,7 @@ struct EnvironmentProfile: Codable, Identifiable, Equatable {
   var id: String { name }
   var command: String { "mkms run -p \(name) -- python ./xx.py" }
 
-  func references(entries: [Summary]) throws -> [String: String] {
+  func references(entries: [Summary], allowEmpty: Bool = false) throws -> [String: String] {
     guard Self.validName(name) else {
       throw Failure(
         L(
@@ -24,7 +24,7 @@ struct EnvironmentProfile: Codable, Identifiable, Equatable {
           "Use letters, numbers, underscores and hyphens. The profile name cannot start with a hyphen."
         ))
     }
-    guard !mappings.isEmpty else { throw Failure(L("请添加一条映射。", "Add a mapping.")) }
+    guard allowEmpty || !mappings.isEmpty else { throw Failure(L("请添加一条映射。", "Add a mapping.")) }
     var refs = [String: String]()
     for row in mappings {
       guard
