@@ -13,6 +13,8 @@ import SwiftUI
         try check(language)
       }
     }
+    await checkProfileRefresh()
+    print("Profile refresh, conflicts, delayed saves and lock OK")
   }
 
   private static func checkServiceMenu(_ language: AppLanguage) {
@@ -148,8 +150,163 @@ import SwiftUI
     precondition(server["command"] as? String == view.command && server["args"] as? [String] == ["mcp"])
   }
 
+  private static func checkWorkspace() throws {
+    let first = EnvironmentProfile(name: "orders-dev", mappings: [
+      EnvironmentMapping(path: "billing-dev/api", field: "token", variable: "BILLING_TOKEN")
+    ])
+    let second = EnvironmentProfile(name: "orders-prod", mappings: [])
+    let secrets = ["orders-dev/database", "orders-dev2/redis", "billing-dev/api", "shared/notify"].map {
+      Profile(name: $0, kind: "env", values: ["token": "fixture"]).summary
+    }
+    let proxy = Profile(name: "orders-dev/only-proxy", kind: "mysql", values: [:]).summary
+    let all = secrets + [proxy]
+    let workspace = ProfileWorkspace()
+    precondition(workspace.entries(in: first, from: all).map(\.name) == [secrets[0].name, secrets[2].name])
+    precondition(workspace.entries(in: second, from: all).isEmpty)
+    workspace.include("shared/notify", in: first)
+    precondition(workspace.entries(in: first, from: all).count == 3)
+    workspace[first].mappings[0].variable = "OTHER"
+    workspace.reconcile([first, second])
+    precondition(workspace[first].mappings[0].variable == "OTHER" && workspace[second] == second)
+    precondition(workspace[first].mappings[0].matches("oth"))
+    precondition(workspace[first].mappings[0].matches("billing"))
+    precondition(!workspace[first].mappings[0].matches("fixture"))
+    workspace.reconcile([second])
+    precondition(workspace[first] == first && workspace.entries(in: first, from: all).count == 2)
+    precondition(EnvironmentMapping.suggestedVariable(path: "proj/9-api", field: "token") == "_9_API_TOKEN")
+    var new = NewSecretDraft(prefix: first.name)
+    new.name = "redis"
+    new.fields[0].value = "fixture"
+    let save = try new.request(profiles: all)
+    precondition(save.name == "orders-dev/redis" && save.kind == "env" && save.values == ["token": "fixture"])
+    new.prefix = "shared/"
+    precondition(new.path == "shared/redis")
+    new.prefix = ""
+    precondition(new.path == "redis")
+    new.name = "orders-dev/database"
+    precondition((try? new.request(profiles: all)) == nil)
+    new.name = "cache"
+    new.fields.append(.init(key: "token", value: "duplicate"))
+    precondition(!new.complete && (try? new.request(profiles: all)) == nil)
+    new.fields[1].key = "other"
+    let multi = try new.request(profiles: all)
+    precondition(multi.values?.count == 2)
+    new.prefix = "invalid//prefix"
+    precondition((try? new.request(profiles: [])) == nil)
+    let groups = ProxyGroup.groups(all, filtering: false)
+    precondition(groups.map(\.id) == protocolList.map(\.id))
+    precondition(groups.flatMap(\.rows).map(\.name) == [proxy.name])
+    precondition(ProxyGroup.groups(all, filtering: true).map(\.id) == ["mysql"])
+    let selected = DashboardSelection.proxy("mysql", proxy.name)
+    precondition(selected.resolved(entries: all, profiles: []) == selected)
+    precondition(selected.resolved(entries: [], profiles: []) == .group("mysql"))
+    precondition(DashboardSelection.profile(first.name).resolved(entries: all, profiles: [second]) == .secrets)
+
+    // A delayed save from a separate window must not redirect a new search
+    // or a navigation that went away and came back.
+    var navigation = DashboardNavigation(selection: .group("http"))
+    let openedAt = navigation.revision
+    navigation.select(.group("redis"))
+    navigation.createdProxy("http", "web", openedAt: openedAt)
+    precondition(navigation.selection == .group("redis"))
+    navigation.select(.group("http"))
+    navigation.createdProxy("http", "web", openedAt: openedAt)
+    precondition(navigation.selection == .group("http"))
+    let secondWindow = navigation.revision
+    navigation.search = "redis"
+    navigation.createdProxy("http", "web", openedAt: secondWindow)
+    precondition(navigation.search == "redis" && navigation.selection == .group("http"))
+    navigation.createdProxy("http", "web", openedAt: navigation.revision)
+    precondition(navigation.search.isEmpty && navigation.selection == .proxy("http", "web"))
+    navigation.select(selected)
+    navigation.collapsed = ["mysql", "http"]
+    let target = navigation.proxyTarget
+    navigation.search = "orders"
+    navigation.search = ""
+    precondition(navigation.collapsed.contains("mysql"))
+    navigation.search = "orders"
+    navigation.select(selected)
+    precondition(navigation.search.isEmpty && navigation.collapsed == ["http"])
+    precondition(navigation.proxyTarget != target && navigation.selection == selected)
+  }
+
+  private static func checkProfileRefresh() async {
+    let original = EnvironmentProfile(name: "orders-dev", mappings: [
+      EnvironmentMapping(path: "shared/cache", field: "token", variable: "TOKEN")
+    ])
+    let entry = Profile(name: "shared/cache", kind: "env", values: ["token": "demo"]).summary
+    var version = original
+    var pending: CheckedContinuation<Reply, Never>?
+    var saves = 0
+    var reject = false
+    let model = Manager(serviceStatus: { .enabled }, expectedBuild: nil, request: { q, _ in
+      if q.action == "save-environment" {
+        saves += 1
+        precondition(q.version == version.version && q.environment?.name == version.name)
+        if reject { return Reply(error: "rejected") }
+        version = q.environment!
+        version.version = UUID().uuidString
+        return Reply()
+      }
+      precondition(q.action == "status")
+      if saves > 0 { return await withCheckedContinuation { pending = $0 } }
+      return Reply(profiles: [entry], locked: false, environments: [version])
+    })
+    let workspace = ProfileWorkspace()
+    await model.refresh()
+    workspace[original].mappings[0].variable = "MY_TOKEN"
+    let draft = workspace[original]
+    await model.refresh()
+    workspace.reconcile(model.environments)
+    precondition(workspace[original] == draft && workspace.conflict(for: original) == nil)
+    version.version = UUID().uuidString
+    version.mappings[0].variable = "EXTERNAL"
+    await model.refresh()
+    workspace.reconcile(model.environments)
+    precondition(workspace[version] == version && workspace.conflict(for: version) == draft)
+    workspace[version].mappings.removeAll()
+    await workspace.save(version, using: model)
+    precondition(saves == 0 && workspace.conflict(for: version) == draft)
+    workspace.resolve(draft, against: version, useDraft: false)
+    precondition(workspace[version] == version && workspace.conflict(for: version) == nil)
+    workspace[original] = draft
+    workspace.reconcile(model.environments)
+    workspace.resolve(draft, against: version, useDraft: true)
+    let latest = version
+    let next = workspace[latest]
+    precondition(next.mappings == draft.mappings && next.version == latest.version && saves == 0)
+    reject = true
+    await workspace.save(latest, using: model)
+    precondition(workspace[latest] == next && !workspace.isSaving(latest))
+    reject = false
+    let task = Task { await workspace.save(latest, using: model) }
+    for _ in 0..<1000 where pending == nil { await Task.yield() }
+    precondition(pending != nil)
+    precondition(!model.busy && workspace.isSaving(latest))
+    workspace[latest].mappings[0].variable = "LATE"
+    precondition(workspace[latest] == next)
+    pending?.resume(returning: Reply(profiles: [entry], locked: false, environments: [version]))
+    pending = nil
+    await task.value
+    workspace.reconcile(model.environments)
+    precondition(!workspace.saveInProgress && workspace[version] == version)
+    precondition(workspace.conflict(for: version) == nil && version.mappings == next.mappings)
+    let beforeLock = version
+    workspace[beforeLock].mappings[0].variable = "BEFORE_LOCK"
+    let interrupted = Task { await workspace.save(beforeLock, using: model) }
+    for _ in 0..<1000 where pending == nil { await Task.yield() }
+    precondition(pending != nil)
+    model.screenLocked()
+    workspace.reset()
+    pending?.resume(returning: Reply(profiles: [entry], locked: false, environments: [version]))
+    await interrupted.value
+    precondition(model.locked && model.environments.isEmpty && !workspace.saveInProgress)
+    precondition(workspace[beforeLock] == beforeLock && workspace.conflict(for: version) == nil)
+  }
+
   private static func check(_ language: AppLanguage) throws {
     try checkMCP()
+    try checkWorkspace()
     let profiles = [
       Profile(name: "dev/billing", kind: "env", values: ["token": "fixture"]).summary,
       Profile(name: "dev/maps", kind: "env", values: ["api_key": "fixture"]).summary,
@@ -160,7 +317,7 @@ import SwiftUI
         EnvironmentMapping(path: "dev/billing", field: "token", variable: "BILLING_TOKEN"),
         EnvironmentMapping(path: "dev/maps", field: "api_key", variable: "MAPS_API_KEY"),
       ])
-    let manager = Manager(serviceStatus: { .enabled }, request: { q, _ in
+    let manager = Manager(serviceStatus: { .enabled }, expectedBuild: nil, request: { q, _ in
       if q.action == "debug" {
         return Reply(debug: DebugSnapshot(mode: .detail, lines: [
           "2026-01-01 08:00:00.000 connection.open conn=1",
@@ -238,7 +395,8 @@ import SwiftUI
     let directory = URL(fileURLWithPath: "build/ui-tests/\(language.rawValue)", isDirectory: true)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     func render<V: View>(
-      _ view: V, _ label: String, _ width: CGFloat, _ height: CGFloat, _ dark: Bool
+      _ view: V, _ label: String, _ width: CGFloat, _ height: CGFloat, _ dark: Bool,
+      model: Manager? = nil
     ) throws {
       let size = NSSize(width: width, height: height)
       let window = NSWindow(
@@ -247,7 +405,7 @@ import SwiftUI
       window.isReleasedWhenClosed = false
       window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
       let content = NSHostingView(
-        rootView: view.environmentObject(manager)
+        rootView: view.environmentObject(model ?? manager)
           .environment(\.locale, Locale(identifier: language.rawValue))
           .environment(\.colorScheme, dark ? .dark : .light).environment(\.dynamicTypeSize, .xLarge)
           .background(Color(nsColor: .windowBackgroundColor)))
@@ -279,11 +437,17 @@ import SwiftUI
     current.start(.check)
     try render(UpdateView(update: current), "update-current", 488, 275, true)
     precondition(current.release?.version == current.local && current.operation == nil)
+    // The HTTP editor polls for status. Isolate it from dashboard fixtures.
+    let httpModel = Manager(serviceStatus: { .enabled }, expectedBuild: nil, request: { _, _ in
+      Reply(profiles: profiles, locked: false, environments: [env])
+    })
+    httpModel.connected = true
+    httpModel.profiles = profiles
     for width: CGFloat in [760, 940, 1280] {
       for dark in [false, true] {
         try render(
           HTTPSettings(original: nil, back: nil, editor: HTTPWindow("")),
-          "access-\(Int(width))-\(dark ? "dark" : "light")", width, 570, dark)
+          "access-\(Int(width))-\(dark ? "dark" : "light")", width, 570, dark, model: httpModel)
         let editor = HTTPDomainEditor(
           host: .constant(host), wide: width >= 1120,
           navigation: .constant(DomainNavigation()),
@@ -296,7 +460,69 @@ import SwiftUI
     let trial = HTTPTrial(domain: host, route: route, mode: "pre")
     precondition(trial.sample("pre").body.isEmpty)
     precondition(trial.sample("post").body.contains("token"))
-    try render(EnvironmentProfiles(copy: { _ in }), "profile", 585, 425, false)
+    try render(Dashboard(), "enable-service", 940, 450, false)
+    manager.status = .enabled
+    try render(Dashboard(selection: .profile(env.name)), "profile", 940, 570, false)
+    let conflict = ProfileWorkspace()
+    var older = env
+    older.version = UUID().uuidString
+    conflict[older].mappings[0].variable = "LOCAL_TOKEN"
+    try render(ProfileDetail(original: env, workspace: conflict, search: .constant(""), copy: { _ in },
+                             allSecrets: {}, edit: { _ in }, rename: {}, remove: {}),
+               "mapping-conflict", 510, 450, true)
+    try render(Dashboard(selection: .secrets), "secrets", 940, 450, false)
+    try render(ProfileNameSheet(edit: ProfileNameEdit(original: nil), saved: { _ in }),
+               "new-profile", 420, 180, false)
+    try render(MappingSheet(profile: EnvironmentProfile(name: env.name, mappings: []),
+                            entries: profiles, source: profiles[0], add: { _ in }),
+               "reference", 490, 315, false)
+    try render(Editor(EditItem(original: nil, kind: "env", defaultPrefix: env.name)),
+               "prefixed-secret", 520, 590, false)
+    let cache = Profile(name: "dev-redis", kind: "redis", values: [:], port: 16379,
+                        access: "session", localLogin: LocalLogin(username: "orders")).summary
+    manager.profiles = profiles + [cache]
+    try render(Dashboard(selection: .proxy("redis", cache.name)), "proxies", 940, 450, false)
+    let sample = EnvironmentProfile(name: "orders-dev", mappings: [
+      EnvironmentMapping(path: "orders-dev/database", field: "username", variable: "DB_USER"),
+      EnvironmentMapping(path: "orders-dev/database", field: "password", variable: "DB_PASSWORD"),
+      EnvironmentMapping(path: "orders-dev/redis", field: "password", variable: "REDIS_PASSWORD"),
+      EnvironmentMapping(path: "billing-dev/api", field: "token", variable: "BILLING_TOKEN"),
+    ])
+    manager.environments = [sample, EnvironmentProfile(name: "orders-prod", mappings: []),
+                            EnvironmentProfile(name: "billing-dev", mappings: [])]
+    let entries = [
+      Profile(name: "orders-dev/database", kind: "env", values: ["username": "demo", "password": "demo"]),
+      Profile(name: "orders-dev/redis", kind: "env", values: ["password": "demo"]),
+      Profile(name: "billing-dev/api", kind: "env", values: ["token": "demo"]),
+      Profile(name: "shared/unmapped", kind: "env", values: ["token": "demo"]),
+    ].map(\.summary)
+    let many = (0..<80).map { n in
+      Profile(name: "orders-db-\(n)", kind: "mysql", values: [:], port: 13306 + n, access: "session",
+              localLogin: LocalLogin(username: "orders")).summary
+    }
+    manager.profiles = entries + [cache] + many
+    manager.running = [cache, many[1], many[73]].map { p in
+      RuntimeInfo(id: p.name, name: p.name, kind: p.kind, port: p.port!, access: "session",
+                  connections: 1, source: "MacKMS.app", started: 1, expires: 0, sessions: ["demo"],
+                  fixedSession: "demo", untilShutdown: true)
+    }
+    for width: CGFloat in [760, 1000] {
+      let dark = width == 760
+      let height: CGFloat = dark ? 450 : 620
+      try render(Dashboard(selection: .profile(sample.name)), "dashboard-\(Int(width))", width, height, dark)
+      try render(Dashboard(selection: .proxy("mysql", many[73].name)), "long-list-\(Int(width))", width, height, dark)
+    }
+    try render(Dashboard(selection: .group("http")), "empty-http", 760, 450, false)
+    precondition(manager.profiles.count == entries.count + 1 + many.count && manager.running.count == 3)
+    manager.profiles = profiles + [cache]
+    manager.running = Array(manager.running.prefix(1))
+    manager.environments = [env]
+    try render(Dashboard(), "running", 940, 450, false)
+    manager.locked = true
+    try render(Dashboard(selection: .profile(sample.name)), "locked-dashboard", 760, 450, false)
+    manager.locked = false
+    manager.profiles = profiles
+    manager.environments = [env]
     var proxy = Profile(name: "orders", kind: "http", values: [:], port: 18081, access: "session",
                         http: HTTPConfig(group: "apps"))
     let edit = EditItem(original: proxy.summary, kind: proxy.kind)

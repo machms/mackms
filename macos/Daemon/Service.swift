@@ -275,7 +275,9 @@ final class Service {
       guard !all.contains(where: { $0.name == env.name && $0.name != q.name }) else {
         throw Failure(L("配置名已存在", "This profile name is already in use."))
       }
-      _ = try env.references(entries: vault.list())
+      // A new profile can be named before its first secret exists. Running
+      // still requires mappings, as does replacing an already populated set.
+      _ = try env.references(entries: vault.list(), allowEmpty: old?.mappings.isEmpty ?? true)
       env.version = UUID().uuidString
       return try approved(
         epoch,

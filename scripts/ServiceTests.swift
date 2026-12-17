@@ -838,11 +838,32 @@ private final class PendingAuthentication: LAContext {
         values: ["host": "test.invalid", "port": "6379", "password": "sample"],
         port: cachePort, access: "session"))
     let row = EnvironmentMapping(path: "dev/billing", field: "token", variable: "BILLING_TOKEN")
+    // Creating the container first must not make an empty profile executable.
+    var starter = Request(action: "save-environment", environment: EnvironmentProfile(name: "new-dev", mappings: []))
+    rejected(starter)
+    allowed = false
+    rejected(starter, cli: false)
+    allowed = true
+    try run(starter, cli: false)
+    rejected(starter, cli: false)
+    rejected(Request(action: "run-profile", name: "new-dev", argv: ["/bin/true"], cwd: "/tmp"))
+    starter.name = "new-dev"
+    starter.version = store.configs["new-dev"]!.version
+    starter.environment?.name = "new-test"
+    try run(starter, cli: false)
+    starter.name = "new-test"
+    starter.version = store.configs["new-test"]!.version
+    starter.environment?.mappings = [row]
+    try run(starter, cli: false)
+    starter.version = store.configs["new-test"]!.version
+    starter.environment?.mappings = []
+    rejected(starter, cli: false)
+    rejected(Request(action: "save-environment", environment: EnvironmentProfile(name: "bad/name", mappings: [])), cli: false)
     let env = EnvironmentProfile(name: "orders-dev", mappings: [row])
     var saveEnv = Request(action: "save-environment", environment: env)
     rejected(saveEnv)
     for invalid in [
-      [row, row], [], [.init(path: "cache", field: "password", variable: "PASSWORD")],
+      [row, row], [.init(path: "cache", field: "password", variable: "PASSWORD")],
       [.init(path: "dev/billing", field: "missing", variable: "TOKEN")],
     ] {
       saveEnv.environment?.mappings = invalid
@@ -854,7 +875,9 @@ private final class PendingAuthentication: LAContext {
     allowed = true
     try run(saveEnv, cli: false)
     rejected(saveEnv, cli: false)
-    let stored = try run(Request(action: "status"), cli: false).environments!.first!
+    let stored = try run(Request(action: "status"), cli: false).environments!.first { $0.name == env.name }!
+    try run(Request(action: "remove-environment", name: starter.name, version: starter.version), cli: false)
+    precondition(store.items["dev/billing"]?.values["token"] == "rotated")
     precondition(stored.mappings == [row] && stored.version != env.version)
     var launch = Request(action: "run-profile", name: env.name, argv: ["/bin/true"], cwd: "/tmp")
     rejected(launch, cli: false)

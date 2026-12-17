@@ -23,6 +23,7 @@ struct HTTPSettings: View {
   let back: (() -> Void)?
   @EnvironmentObject private var model: Manager
   @ObservedObject var editor: HTTPWindow
+  var saved: ((String, String) -> Void)?
   @State private var shared = false
   @State private var filter = ""
   @State private var lastRule = [UUID: UUID]()
@@ -136,6 +137,7 @@ struct HTTPSettings: View {
     Task {
       defer { working = false }
       if await model.perform(request) {
+        saved?("http", name)
         editor.close()
       } else {
         problem = model.failure ?? L("服务正在刷新，请重试。", "The service is refreshing. Try again.")

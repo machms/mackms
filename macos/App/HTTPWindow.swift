@@ -10,7 +10,9 @@ import SwiftUI
 
   init(_ key: String) { self.key = key }
 
-  static func open(_ original: Summary?, model: Manager, back: (() -> Void)? = nil) {
+  static func open(
+    _ original: Summary?, model: Manager, back: (() -> Void)? = nil, saved: ((String, String) -> Void)? = nil
+  ) {
     let key = original?.name ?? ""
     if let w = editors[key]?.window {
       w.makeKeyAndOrderFront(nil)
@@ -18,7 +20,7 @@ import SwiftUI
     }
     let editor = HTTPWindow(key)
     editors[key] = editor
-    let view = HTTPSettings(original: original, back: back, editor: editor).environmentObject(model)
+    let view = HTTPSettings(original: original, back: back, editor: editor, saved: saved).environmentObject(model)
     let controller = NSHostingController(rootView: view)
     let w = NSWindow(contentViewController: controller)
     editor.window = w

@@ -4,6 +4,7 @@ struct EditItem: Identifiable {
   let id = UUID()
   let original: Summary?
   let kind: String
+  var defaultPrefix = ""
 
   func aliasIssue(_ name: String, profiles: [Summary]) -> String? {
     if name.isEmpty { return L("请输入别名。", "Enter an alias.") }
@@ -29,6 +30,7 @@ struct EditItem: Identifiable {
 struct ConfigurationSheet: View {
   let item: EditItem
   var backToChooser: (() -> Void)?
+  var saved: ((String, String) -> Void)?
   @State private var selected: String?
   @Environment(\.dismiss) private var dismiss
   @EnvironmentObject private var model: Manager
@@ -42,7 +44,7 @@ struct ConfigurationSheet: View {
           Button {
             if spec.id == "http" {
               dismiss()
-              HTTPWindow.open(nil, model: model, back: backToChooser)
+              HTTPWindow.open(nil, model: model, back: backToChooser, saved: saved)
             } else {
               selected = spec.id
             }
@@ -66,8 +68,8 @@ struct ConfigurationSheet: View {
       }.padding(20).frame(width: 490)
     } else {
       Editor(
-        EditItem(original: item.original, kind: kind),
-        back: item.kind.isEmpty ? { selected = nil } : nil
+        EditItem(original: item.original, kind: kind, defaultPrefix: item.defaultPrefix),
+        back: item.kind.isEmpty ? { selected = nil } : nil, saved: saved
       ).id(kind)
     }
   }
@@ -213,24 +215,28 @@ struct ProxyDraft {
 struct Editor: View {
   let back: (() -> Void)?
   let item: EditItem
+  let saved: ((String, String) -> Void)?
   @EnvironmentObject private var model: Manager
   @Environment(\.dismiss) private var dismiss
   @State private var name: String
   @State private var proxy: ProxyDraft
   @State private var secret: SecretDraft
+  @State private var newSecret: NewSecretDraft
   @State private var addingField = false
   @State private var pendingField: String?
   @FocusState private var focusedField: String?
   @State private var problem: String?
   @State private var saving = false
 
-  init(_ item: EditItem, back: (() -> Void)? = nil) {
+  init(_ item: EditItem, back: (() -> Void)? = nil, saved: ((String, String) -> Void)? = nil) {
     self.back = back
     self.item = item
+    self.saved = saved
     let old = item.original
     _name = State(initialValue: old?.name ?? "")
     _proxy = State(initialValue: ProxyDraft(item))
     _secret = State(initialValue: SecretDraft(item.kind == "env" ? old : nil))
+    _newSecret = State(initialValue: NewSecretDraft(prefix: item.defaultPrefix))
   }
   private var kind: String { item.kind }
   private var spec: ProtocolSpec? { proxySpecs[kind] }
@@ -247,7 +253,10 @@ struct Editor: View {
     if kind == "env" { return L("可注入字段", "Fields for Injection") }
     return objectStorage ? L("上游信息", "Upstream") : L("上游信息 · 仅代理", "Upstream · Proxy Only")
   }
-  private var aliasIssue: String? { item.aliasIssue(name, profiles: model.profiles) }
+  private var isNewSecret: Bool { kind == "env" && item.original == nil }
+  private var aliasIssue: String? {
+    item.aliasIssue(isNewSecret ? newSecret.path : name, profiles: model.profiles)
+  }
 
   private func secretRow(_ key: String) -> some View {
     LabeledContent(key) {
@@ -318,12 +327,17 @@ struct Editor: View {
   private func clearValues() {
     proxy.entries.removeAll()
     secret = SecretDraft(nil)
+    newSecret = NewSecretDraft()
   }
   private func save() {
     guard !saving else { return }
     let q: Request
     do {
-      q = kind == "env" ? secret.request(name: name) : try proxy.request(name: name, profiles: model.profiles)
+      if isNewSecret {
+        q = try newSecret.request(profiles: model.profiles)
+      } else {
+        q = kind == "env" ? secret.request(name: name) : try proxy.request(name: name, profiles: model.profiles)
+      }
     } catch {
       problem = (error as? Failure)?.message ?? L("请检查代理配置。", "Check the proxy configuration.")
       return
@@ -334,6 +348,7 @@ struct Editor: View {
       defer { saving = false }
       if await model.perform(q) {
         clearValues()
+        if item.original == nil, let alias = q.name { saved?(kind, alias) }
         dismiss()
       } else {
         problem = model.failure ?? L("服务正在更新，请重试", "The service is busy. Try again.")
@@ -356,11 +371,14 @@ struct Editor: View {
       }
       Form {
         Section(L("基本信息", "General")) {
-          TextField(
-            L("别名", "Alias"), text: $name, prompt: Text(kind == "env" ? "dev/billing" : "dev-" + kind)
-          )
-            .disabled(item.original != nil)
-          if !name.isEmpty, let aliasIssue {
+          if isNewSecret {
+            NewSecretPath(draft: $newSecret)
+          } else {
+            TextField(
+              L("别名", "Alias"), text: $name, prompt: Text(kind == "env" ? "dev/billing" : "dev-" + kind)
+            ).disabled(item.original != nil)
+          }
+          if !(isNewSecret ? newSecret.name : name).isEmpty, let aliasIssue {
             Text(aliasIssue).foregroundStyle(.red)
           }
           if kind != "env" {
@@ -425,7 +443,9 @@ struct Editor: View {
           }
         }
         Section(fieldsTitle) {
-          if kind == "env" {
+          if isNewSecret {
+            NewSecretFields(draft: $newSecret)
+          } else if kind == "env" {
             ForEach(secret.fields, id: \.self) { key in secretRow(key) }
             Button { addingField = true } label: {
               Label(L("添加字段", "Add Field"), systemImage: "plus")
@@ -462,7 +482,8 @@ struct Editor: View {
         Spacer()
         Button(L("取消", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
         Button(L("保存", "Save")) { save() }.buttonStyle(.borderedProminent).disabled(
-          saving || (kind == "env" && (aliasIssue != nil || !secret.complete || model.busy)))
+          saving || (kind == "env" && (aliasIssue != nil || model.busy ||
+            (isNewSecret ? !newSecret.complete : !secret.complete))))
       }
     }.padding(20).frame(width: 520, height: kind == "trino" ? 640 : 590)
       .sheet(isPresented: $addingField, onDismiss: finishAddingField) {
