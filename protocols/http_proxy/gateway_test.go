@@ -354,26 +354,6 @@ func TestDialRestrictions(t *testing.T) {
 func TestCaptureBeforeRenderAndAfterLogin(t *testing.T) {
 	for _, mode := range []string{"sync", "async"} {
 		t.Run(mode, func(t *testing.T) {
-			root, err := filepath.EvalSymlinks(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			var st syscall.Stat_t
-			if err = syscall.Stat(root, &st); err != nil {
-				t.Fatal(err)
-			}
-			temp, err := net.Listen("tcp4", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			port := temp.Addr().(*net.TCPAddr).Port
-			base := "http://" + temp.Addr().String()
-			temp.Close()
-			cfg := core.Profile{Kind: "http", Name: "capture", Access: "session", Port: port, Capture: &core.CaptureConfig{Root: root, Device: uint64(st.Dev), Inode: st.Ino, Mode: mode, Responses: true, MaxPayloadBytes: 1024, MaxBodyBytes: 512, FileMiB: 1, QuotaMiB: 2, Days: 7}}
-			routes, err := compile(sample())
-			if err != nil {
-				t.Fatal(err)
-			}
 			up := transportFunc(func(r *http.Request) (*http.Response, error) {
 				header := http.Header{"X-Login": {"login-private"}}
 				body := "login-private"
@@ -389,21 +369,8 @@ func TestCaptureBeforeRenderAndAfterLogin(t *testing.T) {
 				}
 				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Header: header}, nil
 			})
-			r, err := core.Open(cfg, func(r *core.Runtime, l net.Listener) error {
-				g := &gateway{r: r, routes: routes, grants: map[string]*grant{}, upstream: up}
-				ctx, cancel := context.WithCancel(context.Background())
-				g.grants["a"] = &grant{ctx: ctx, cancel: cancel, pool: newPool(), domains: map[string]*scope{"orders": {values: map[string]value{"USER": {Text: "rendered-private"}}}}}
-				r.Revoked = g.revoke
-				g.serve(l)
-				return nil
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer r.Close()
-			if !r.Grant(core.Grant{ID: "a", Secret: "test-token"}) {
-				t.Fatal("grant")
-			}
+			sc := &scope{values: map[string]value{"USER": {Text: "rendered-private"}}}
+			base, recording := recordingGateway(t, mode, sample(), sc, newPool(), up)
 			for _, path := range []string{"/login", "/login?bad", "/eu/orders/42"} {
 				body := ""
 				if path == "/eu/orders/42" {
@@ -415,16 +382,116 @@ func TestCaptureBeforeRenderAndAfterLogin(t *testing.T) {
 					t.Fatal(path, b)
 				}
 			}
-			r.Close()
-			files, _ := filepath.Glob(filepath.Join(root, "http", "capture", "*", "*.jsonl"))
-			if len(files) != 1 {
-				t.Fatal(files)
-			}
-			raw, err := os.ReadFile(files[0])
-			out := string(raw)
-			if err != nil || strings.Contains(out, "-private") || strings.Contains(out, "test-token") || !strings.Contains(out, "[[kms:USER]]") || !strings.Contains(out, "echo [redacted]") || strings.Count(out, "http.status") != 2 {
-				t.Fatalf("capture %v %s", err, out)
+			out := recording()
+			if strings.Contains(out, "-private") || strings.Contains(out, "test-token") || !strings.Contains(out, "[[kms:USER]]") || !strings.Contains(out, "echo [redacted]") || strings.Count(out, "http.status") != 2 {
+				t.Fatalf("capture %s", out)
 			}
 		})
+	}
+}
+
+func recordingGateway(t *testing.T, mode string, config Config, sc *scope, executor *pool, up http.RoundTripper) (string, func() string) {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st syscall.Stat_t
+	if err = syscall.Stat(root, &st); err != nil {
+		t.Fatal(err)
+	}
+	temp, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := temp.Addr().(*net.TCPAddr).Port
+	base := "http://" + temp.Addr().String()
+	temp.Close()
+	cfg := core.Profile{Kind: "http", Name: "capture", Access: "session", Port: port, Capture: &core.CaptureConfig{Root: root, Device: uint64(st.Dev), Inode: st.Ino, Mode: mode, Responses: true, MaxPayloadBytes: 1024, MaxBodyBytes: 512, FileMiB: 1, QuotaMiB: 2, Days: 7}}
+	routes, err := compile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := core.Open(cfg, func(r *core.Runtime, l net.Listener) error {
+		g := &gateway{r: r, routes: routes, grants: map[string]*grant{}, upstream: up}
+		ctx, cancel := context.WithCancel(context.Background())
+		g.grants["a"] = &grant{ctx: ctx, cancel: cancel, pool: executor, domains: map[string]*scope{"orders": sc}}
+		r.Revoked = g.revoke
+		g.serve(l)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.Close)
+	if !r.Grant(core.Grant{ID: "a", Secret: "test-token"}) {
+		t.Fatal("grant")
+	}
+
+	return base, func() string {
+		t.Helper()
+		r.Close()
+		files, _ := filepath.Glob(filepath.Join(root, "http", "capture", "*", "*.jsonl"))
+		if len(files) != 1 {
+			t.Fatal(files)
+		}
+		raw, err := os.ReadFile(files[0])
+		out := string(raw)
+
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+}
+
+func TestPostHistorySurvivesRollbackAndReplacement(t *testing.T) {
+	for _, mode := range []string{"sync", "async"} {
+		for _, tc := range []struct {
+			name        string
+			status      int
+			after, want string
+		}{
+			{"rollback", 401, "", "original-private"},
+			{"replace", 200, "    ctx.env.set('ACCESS_TOKEN','next-private',scope='session')\n", "next-private"},
+			{"delete", 200, "    ctx.env.unset('ACCESS_TOKEN',scope='session')\n", ""},
+			{"budget", 200, "    for i in range(6): ctx.env.set('TEMP',str(i)+'x'*60000)\n", "first-private"},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				cfg := sample()
+				d := &cfg.Hosts[0]
+				d.Routes[2].Response = "buffer"
+				d.Routes[2].Post = Script{Name: "save_login", Source: login, Mode: "oneshot", Body: true, SessionWrites: "ACCESS_TOKEN"}
+				if tc.after != "" {
+					d.Post = Script{Name: "update_login", Source: "def post(ctx):\n" + tc.after, Mode: "oneshot", SessionWrites: "ACCESS_TOKEN", RequestWrites: "TEMP"}
+				}
+				const raw = `{"data":{"token":"first-private","detail":"visible"}}`
+				sc := &scope{values: map[string]value{"ACCESS_TOKEN": {Text: "original-private"}}}
+				base, recording := recordingGateway(t, mode, cfg, sc, pythonPool(t), transportFunc(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(raw)), Header: http.Header{"X-Custom": {"first-private"}}, ContentLength: int64(len(raw))}, nil
+				}))
+				res := invoke(t, base, "POST", "/login", "orders.test", "test-token", "", nil)
+				if b := responseData(t, res); b != raw || res.StatusCode != tc.status || res.Header.Get("X-Custom") != "first-private" {
+					t.Fatalf("response changed %d %s", res.StatusCode, b)
+				}
+				out := recording()
+				sc.mu.Lock()
+				final := sc.values["ACCESS_TOKEN"]
+				sc.mu.Unlock()
+				if final.Text != tc.want || final.Deleted != (tc.name == "delete") {
+					t.Fatal("unexpected committed state")
+				}
+				if strings.Contains(out, "-private") {
+					t.Error("recorded a credential from Post")
+				}
+				if tc.name == "budget" {
+					if !strings.Contains(out, `"omitted":true`) || strings.Contains(out, "visible") {
+						t.Error("unsafe sample retained over budget")
+					}
+				} else if !strings.Contains(out, "visible") || !strings.Contains(out, "[redacted]") {
+					t.Error("missing masked response")
+				}
+			})
+		}
 	}
 }

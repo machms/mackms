@@ -11,7 +11,6 @@ import (
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/machms/mackms/internal/core"
-	"github.com/machms/mackms/protocols/internal/interceptor"
 )
 
 type preparedStmt struct {
@@ -175,7 +174,7 @@ type statements struct {
 	sync.Mutex
 	owner    *mysqlSession
 	flow     *core.Flow
-	policy   *interceptor.Plugin
+	policy   queryPolicy
 	pending  *command
 	unknown  bool
 	prepared map[uint32]*preparedStmt

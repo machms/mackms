@@ -42,6 +42,28 @@ type transaction struct {
 	mock               map[string]string
 	calls              int
 	active             func() bool
+	// Capture uses a separate, append-only history. A transaction rollback
+	// must not erase the evidence needed to mask the original response.
+	masks      map[string]struct{}
+	maskBytes  int
+	omitSample bool
+}
+
+func (t *transaction) remember(text string) {
+	if t.masks == nil || text == "" {
+		return
+	}
+	if _, seen := t.masks[text]; seen {
+		return
+	}
+	// The redactor expands each value into several encoded forms.
+	if len(t.masks) >= 256 || t.maskBytes+len(text) > 256<<10 {
+		t.omitSample = true
+		t.masks = nil
+		return
+	}
+	t.masks[text] = struct{}{}
+	t.maskBytes += len(text)
 }
 
 func (s *scope) begin(ctx context.Context, m *Match, app map[string]string) *transaction {
@@ -100,6 +122,9 @@ func (t *transaction) write(s Script, key, layer string, text *string, ttl *int)
 		t.changes[key] = v
 	default:
 		return errDenied
+	}
+	if text != nil {
+		t.remember(*text)
 	}
 	return nil
 }

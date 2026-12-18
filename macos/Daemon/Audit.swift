@@ -145,8 +145,21 @@ final class AuditLedger {
     return events
   }
 
-  func clear() throws {
-    try writer.sync { try erase() }
+  // Establish FIFO order during authorization, then wait outside the
+  // service state lock. Recheck the generation when the writer catches up.
+  func enqueueClear(validate: @escaping () throws -> Void) -> () throws -> Void {
+    var failure: Error?
+    let task = DispatchWorkItem { [self] in
+      do {
+        try validate()
+        try erase()
+      } catch { failure = error }
+    }
+    writer.async(execute: task)
+    return {
+      task.wait()
+      if let failure { throw failure }
+    }
   }
 
   private func erase() throws {

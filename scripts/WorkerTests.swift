@@ -184,15 +184,24 @@ import Foundation
     let cache = profiles.first { $0.kind == "redis" }!
     let second = try workers.open([cache], pid: pid, ttl: 30)
     try check(first["redis"]!["password"] != second["redis"]!["password"], "shared password")
-    // Hold the audit writer to simulate a slow filesystem. Revocation must
-    // still take effect before any subsequent ledger operation is possible.
+    // Exercise the actual service entry points and a live grant while
+    // an authenticated clear is waiting for a stalled filesystem.
+    let clearRefused = DispatchSemaphore(value: 0)
     auditWriter.suspend()
     do {
       defer { auditWriter.resume() }
-      try workers.revoke(first["redis"]!["username"]!)
+      service.work.async {
+        let result = service.response(to: Request(action: "clear-audit"), cli: false, pid: getpid())
+        if result.error != nil { clearRefused.signal() }
+      }
+      try check(clearRefused.wait(timeout: .now() + 0.05) == .timedOut, "clear did not wait for writer")
+      _ = try service.handle(Request(action: "revoke", name: first["redis"]!["username"]!), cli: true, pid: pid)
       try check(workers.snapshot().first { $0.name == "redis" }?.sessions.count == 1,
                 "slow audit blocked revocation")
+      service.lockForScreen()
     }
+    try check(clearRefused.wait(timeout: .now() + 2) == .success, "stale clear accepted")
+    _ = try service.handle(Request(action: "unlock"), cli: false, pid: pid)
     let redis = workers.snapshot().first { $0.name == "redis" }
     try check(redis?.sessions == [second["redis"]!["username"]!], "wrong session revoked")
     app.terminate()

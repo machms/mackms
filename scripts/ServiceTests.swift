@@ -361,6 +361,47 @@ private final class PendingAuthentication: LAContext {
     precondition(!reasons.contains { $0.contains(login.password) })
   }
 
+  private static func testSuspendedAuditClear() throws {
+    let base = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: base) }
+    let writer = DispatchQueue(label: "test.suspended.audit")
+    let ledger = AuditLedger(folder: base, writer: writer)
+    ledger.record(.modified, Profile(name: "test", kind: "env", values: [:]).summary)
+    ledger.flush()
+    let authenticated = DispatchSemaphore(value: 0)
+    let service = Service(vault: TestVault(), proxies: Proxies(team: "TEST", audit: ledger)) { _ in
+      authenticated.signal()
+    }
+    let clear = DispatchSemaphore(value: 0)
+    let revoked = DispatchSemaphore(value: 0)
+    let locked = DispatchSemaphore(value: 0)
+    let rejected = DispatchSemaphore(value: 0)
+    writer.suspend()
+    service.work.async {
+      let reply = service.response(to: Request(action: "clear-audit"), cli: false, pid: getpid())
+      if reply.error != nil { rejected.signal() }
+      clear.signal()
+    }
+    precondition(authenticated.wait(timeout: .now() + 2) == .success)
+    precondition(clear.wait(timeout: .now() + 0.05) == .timedOut)
+    DispatchQueue.global().async {
+      _ = service.response(to: Request(action: "revoke", name: "missing"), cli: true, pid: getpid())
+      revoked.signal()
+    }
+    let revokeReady = revoked.wait(timeout: .now() + 0.5) == .success
+    DispatchQueue.global().async {
+      service.lockForScreen()
+      locked.signal()
+    }
+    let lockReady = locked.wait(timeout: .now() + 0.5) == .success
+    writer.resume()
+    precondition(clear.wait(timeout: .now() + 2) == .success)
+    precondition(revokeReady && lockReady, "Delayed audit clear blocked revoke or lock")
+    precondition(rejected.wait(timeout: .now()) == .success)
+    let remaining = try ledger.read()
+    precondition(remaining.count == 1, "stale clear crossed the lock generation")
+  }
+
   private static func testAuditAndRecording() throws {
     let base = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
       .appendingPathComponent(UUID().uuidString)
@@ -467,6 +508,7 @@ private final class PendingAuthentication: LAContext {
   }
 
   static func main() throws {
+    try testSuspendedAuditClear()
     try testAuditAndRecording()
     try AppLanguage.$current.withValue(.chinese) {
       try testService()

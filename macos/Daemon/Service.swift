@@ -112,8 +112,8 @@ final class Service {
   }
 
   // All authorized actions recheck the lock generation before committing.
-  private func approved(_ epoch: Int, _ reason: String, _ action: () throws -> Reply) throws
-    -> Reply
+  private func approved<T>(_ epoch: Int, _ reason: String, _ action: () throws -> T) throws
+    -> T
   {
     if let authorize {
       try authorize(reason)
@@ -245,10 +245,19 @@ final class Service {
         throw Failure(L("请在应用中查看审计记录。","View audit records in the app."))
       }
       if q.action == "clear-audit" {
-        return try approved(epoch,L("清空本机授权审计记录","Clear the local authorization history")) {
-          try ledger.clear()
-          return Reply(audit: [])
+        let validate = { [self] in
+          try state.withLock {
+            guard generation == epoch, !locked else {
+              throw Failure(L("服务已锁定","Service locked."))
+            }
+          }
         }
+        let wait = try approved(epoch,L("清空本机授权审计记录","Clear the local authorization history")) {
+          ledger.enqueueClear(validate: validate)
+        }
+        try wait()
+        try validate()
+        return Reply(audit: [])
       }
       let rows = try ledger.read()
       state.lock()

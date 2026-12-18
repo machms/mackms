@@ -197,6 +197,12 @@ func (g *gateway) begin(req *http.Request, m *Match, id string) (*transaction, c
 	ctx, cancel := context.WithCancel(req.Context())
 	stop := context.AfterFunc(s.ctx, cancel)
 	t := s.domains[m.d.ID].begin(ctx, m, g.app[m.d.ID])
+	if g.r.Config.Capture != nil {
+		t.masks = make(map[string]struct{})
+		for _, v := range t.snapshot {
+			t.remember(v.Text)
+		}
+	}
 	t.executor = s.pool
 	t.active = func() bool { _, ok := g.r.Sessions.Lookup(id); return ok }
 	t.headers = req.Header
@@ -229,20 +235,21 @@ func validRequestHeaders(h http.Header) bool {
 }
 
 func (t *transaction) captureFlow(f *core.Flow) *core.Flow {
-	if !f.Enabled() {
+	if !f.Enabled() || len(t.masks) == 0 {
 		return f
 	}
-	var values []string
-	for _, v := range t.snapshot {
-		values = append(values, v.Text)
-	}
-	for _, v := range t.changes {
-		values = append(values, v.Text)
-	}
-	for _, v := range t.local {
+	values := make([]string, 0, len(t.masks))
+	for v := range t.masks {
 		values = append(values, v)
 	}
 	return f.WithSecrets(values...)
+}
+
+func (t *transaction) captureResponse(f *core.Flow, res *http.Response, start time.Time) error {
+	if t.omitSample {
+		return f.OnOperation("http.status", core.Fields{"status": res.StatusCode, "elapsed_ms": time.Since(start).Milliseconds(), "omitted": true})
+	}
+	return t.captureFlow(f).HTTPResponse(res, start, false)
 }
 
 // Templates can insert secrets into arbitrary headers and bodies. Sample
@@ -251,6 +258,10 @@ func (t *transaction) captureRequest(f *core.Flow, req *http.Request) error {
 	if !f.Enabled() {
 		return nil
 	}
+	if t.omitSample {
+		return f.OnOperation("http.request", core.Fields{"method": req.Method, "omitted": true})
+	}
+	f = t.captureFlow(f)
 	original := req.WithContext(req.Context())
 	original.Header = t.headers
 	if t.original == nil {
@@ -367,7 +378,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(41002, locale.Text("输出路径无效", "Invalid output path"))
 		return
 	}
-	flow := t.captureFlow(g.r.Flow(c))
+	flow := g.r.Flow(c)
 	start := time.Now()
 	if err := t.captureRequest(flow, r); err != nil {
 		fail(41006, locale.Text("请求录制失败", "Request recording failed"))
@@ -401,7 +412,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return errDenied
 			}
 			if m.r == nil {
-				return flow.HTTPResponse(res, start, false)
+				return t.captureResponse(flow, res, start)
 			}
 			reply := &response{Status: res.StatusCode, Headers: res.Header}
 			if m.r.Response != "stream" {
@@ -432,7 +443,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				res.Body = io.NopCloser(bytes.NewReader(ack))
 				return nil
 			}
-			return t.captureFlow(flow).HTTPResponse(res, start, false)
+			return t.captureResponse(flow, res, start)
 		},
 		ErrorHandler: func(_ http.ResponseWriter, _ *http.Request, err error) {
 			if post {

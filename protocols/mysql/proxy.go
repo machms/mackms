@@ -19,6 +19,10 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/charset"
 )
 
+type queryPolicy interface {
+	Allow(context.Context, any) (bool, error)
+}
+
 // One authentication handler and one TLS upstream per downstream connection.
 type mysqlSession struct {
 	server.EmptyHandler
@@ -101,7 +105,7 @@ func (s *mysqlSession) OnAuthSuccess(local *server.Conn) error {
 
 func Start(w *core.Runtime, l net.Listener) error {
 	var localTLS *tls.Config
-	var policy *interceptor.Plugin
+	var policy queryPolicy
 	var err error
 	if w.Config.Values["local_tls"] == "enabled" {
 		localTLS, err = loopbackTLS()
@@ -110,16 +114,17 @@ func Start(w *core.Runtime, l net.Listener) error {
 		}
 	}
 	if w.Config.Interceptor != "" {
-		policy, err = interceptor.Load("mysql", w.Config.Interceptor)
-		if err != nil || policy.SHA256() != w.Config.InterceptorSHA256 {
+		plugin, err := interceptor.Load("mysql", w.Config.Interceptor)
+		if err != nil || plugin.SHA256() != w.Config.InterceptorSHA256 {
 			return errors.New("invalid MySQL interceptor")
 		}
+		policy = plugin
 	}
 	core.ServeTCP(l, func(c net.Conn) { handle(w, c, localTLS, policy) })
 	return nil
 }
 
-func handle(w *core.Runtime, c net.Conn, localTLS *tls.Config, policy *interceptor.Plugin) {
+func handle(w *core.Runtime, c net.Conn, localTLS *tls.Config, policy queryPolicy) {
 	localServer := server.NewServer("8.0.36-kms", mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, localTLS)
 	localServer.SetInitialStatus(mysql.SERVER_STATUS_AUTOCOMMIT)
 	localServer.SetCapability(mysql.CLIENT_FOUND_ROWS)
@@ -140,10 +145,11 @@ func handle(w *core.Runtime, c net.Conn, localTLS *tls.Config, policy *intercept
 	up := session.remote.Conn
 	ctx, cancel := context.WithCancel(w.Sessions.Context(c))
 	defer cancel()
-	for msg := range readCommands(ctx, cancel, local) {
+	for incoming := range readCommands(ctx, cancel, local) {
+		msg := incoming.packet
 		command := msg[4]
 		switch command {
-		case mysql.COM_QUIT, mysql.COM_QUERY, mysql.COM_PING, mysql.COM_INIT_DB, mysql.COM_FIELD_LIST,
+		case mysql.COM_QUERY, mysql.COM_PING, mysql.COM_INIT_DB, mysql.COM_FIELD_LIST,
 			mysql.COM_STMT_PREPARE, mysql.COM_STMT_EXECUTE, mysql.COM_STMT_FETCH, mysql.COM_STMT_CLOSE,
 			mysql.COM_STMT_RESET, mysql.COM_STMT_SEND_LONG_DATA, mysql.COM_RESET_CONNECTION:
 		default:
@@ -156,27 +162,37 @@ func handle(w *core.Runtime, c net.Conn, localTLS *tls.Config, policy *intercept
 			return
 		}
 		up.ResetSequence()
-		if !operation.Commit() || up.WritePacket(msg) != nil {
+		if !operation.Commit() {
+			return
+		}
+		if incoming.admitted != nil {
+			close(incoming.admitted)
+		}
+		if up.WritePacket(msg) != nil {
 			w.Trace(c).Log("mysql.forward_failed")
 			return
 		}
 		if trace := w.Trace(c); trace.Enabled() {
 			trace.Log("mysql.forward", "command", command, "bytes", len(msg)-4)
 		}
-		if command == mysql.COM_QUIT {
-			return
-		}
 	}
 }
 
-// Keep reading the client while the serial forwarder awaits approval. EOF
-// cancels that approval even if the grant itself remains active. At most
-// one additional packet can wait on this unbuffered channel.
-func readCommands(ctx context.Context, cancel context.CancelFunc, local *server.Conn) <-chan []byte {
-	commands := make(chan []byte)
+type incomingCommand struct {
+	packet   []byte
+	admitted chan struct{}
+}
+
+// QUIT and EOF cancel a suspended approval. A second command arriving
+// before admission of a query cannot wait behind that same query: the
+// reader would be unable to observe the client's subsequent disconnect.
+// Reject such pipelining. No-reply commands like SEND_LONG_DATA can stream.
+func readCommands(ctx context.Context, cancel context.CancelFunc, local *server.Conn) <-chan incomingCommand {
+	commands := make(chan incomingCommand)
 	go func() {
 		defer close(commands)
 		defer cancel()
+		var previous <-chan struct{}
 		for {
 			local.ResetSequence()
 			var msg bytes.Buffer
@@ -184,8 +200,24 @@ func readCommands(ctx context.Context, cancel context.CancelFunc, local *server.
 			if err := local.ReadPacketTo(&msg); err != nil || msg.Len() <= 4 {
 				return
 			}
+			incoming := incomingCommand{packet: msg.Bytes()}
+			if incoming.packet[4] == mysql.COM_QUIT {
+				return
+			}
+			if previous != nil {
+				select {
+				case <-previous:
+				default:
+					return
+				}
+			}
+			switch incoming.packet[4] {
+			case mysql.COM_QUERY, mysql.COM_STMT_EXECUTE, mysql.COM_STMT_PREPARE:
+				incoming.admitted = make(chan struct{})
+			}
+			previous = incoming.admitted
 			select {
-			case commands <- msg.Bytes():
+			case commands <- incoming:
 			case <-ctx.Done():
 				return
 			}
