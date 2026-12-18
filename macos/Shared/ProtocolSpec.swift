@@ -80,7 +80,7 @@ extension InputField {
 
   func validate(_ value: String) throws {
     let invalid = Failure(L("请检查上游字段 \(label)", "Check the upstream field “\(label)”."))
-    guard value.utf8.count <= 4096, !value.utf8.contains(0) else { throw invalid }
+    guard value.utf8.count <= (["jump_hosts","private_key","certificate"].contains(key) ? 65536 : 4096), !value.utf8.contains(0) else { throw invalid }
     if !pattern.isEmpty && value.range(of: "^(?:\(pattern))\\z", options: .regularExpression) == nil
     {
       throw invalid

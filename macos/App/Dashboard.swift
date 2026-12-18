@@ -3,9 +3,10 @@ import ServiceManagement
 import SwiftUI
 
 enum Page: Equatable {
-  case active, secrets, proxies
+  case active, secrets, proxies, audit
   var title: String {
     switch self {
+    case .audit: return L("审计记录", "Audit History")
     case .active: return L("正在运行", "Running")
     case .secrets: return L("密钥", "Secrets")
     case .proxies: return L("代理配置", "Proxies")
@@ -13,6 +14,7 @@ enum Page: Equatable {
   }
   var icon: String {
     switch self {
+    case .audit: return "list.clipboard"
     case .active: return "waveform.path.ecg"
     case .secrets: return "key"
     case .proxies: return "network"
@@ -75,6 +77,7 @@ struct Dashboard: View {
   }
   private var pageAction: String {
     switch current {
+    case .audit: return L("搜索别名、事件或进程", "Search aliases, events or processes")
     case .active: return L("查看正在运行的代理", "View Running Proxies")
     case .secrets: return L("管理密钥条目", "Manage Secrets")
     case .proxies: return L("管理代理配置", "Manage Proxies")
@@ -430,6 +433,8 @@ struct Dashboard: View {
           search: search, lastProfile: lastProfile, select: { select(.profile($0)) },
           copy: copy, edit: { edit = $0 }, remove: removeEntry)
       }
+    case .audit:
+      AuditHistory(search: search)
     case .proxies:
       proxyList
     case .active:
@@ -576,7 +581,18 @@ struct Dashboard: View {
           HStack(spacing: 14) {
             Image(systemName: "circle.fill").font(.caption).foregroundStyle(.green)
             VStack(alignment: .leading, spacing: 6) {
-              Text(p.name).font(.headline)
+              HStack {
+                Text(p.name).font(.headline)
+                if p.recording == true {
+                  Circle().fill(.red).frame(width: 7,height: 7).help(L("正在录制","Recording"))
+                }
+              }
+              if let n = p.dropped, n > 0 {
+                Text(L("录制异常，丢弃 \(n) 条", "Recording failed · \(n) dropped")).foregroundStyle(.orange)
+              }
+              if p.hostRejected == true {
+                Text(L("SSH 主机密钥校验失败","SSH host key verification failed")).foregroundStyle(.red)
+              }
               if let detail = HTTPConfig.localizedSummary(p.detail) {
                 Text(L("运行版本", "Version") + " \((p.version ?? "").prefix(8)) · \(detail)").font(.callout)
               }

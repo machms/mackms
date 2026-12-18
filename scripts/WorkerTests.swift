@@ -10,7 +10,7 @@ import Foundation
     do {
       try check()
       print(
-        "Signed workers OK · \(protocolList.count) types, fixed login, sharing, rollback, exit, restart, expiry")
+        "Signed workers OK · \(protocolList.count) types, fixed login, sharing, rollback, exit, restart, expiry, capture, audit")
     } catch {
       fputs(
         "Worker smoke test failed: \((error as? Failure)?.message ?? "unexpected failure")\n",
@@ -25,7 +25,13 @@ import Foundation
       throw Failure("expected team and one free port per protocol")
     }
     let path = URL(fileURLWithPath: "build/MacKMS.app/Contents/Helpers/kms-proxy")
-    let workers = Proxies(team: args[1], executable: path)
+    let scratch = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false,
+                                             attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    let auditWriter = DispatchQueue(label: "tests.audit")
+    let ledger = AuditLedger(folder: scratch.appendingPathComponent("audit"), writer: auditWriter)
+    let workers = Proxies(team: args[1], audit: ledger, executable: path)
     defer { workers.closeAll() }
     let app = Process()
     app.executableURL = URL(fileURLWithPath: "/bin/sleep")
@@ -33,15 +39,18 @@ import Foundation
     try app.run()
     defer { if app.isRunning { app.terminate() } }
     let pid = app.processIdentifier
-    let profiles = protocolList.enumerated().map { i, spec in
+    var profiles = protocolList.enumerated().map { i, spec in
       return Profile(
         name: spec.id, kind: spec.id, values: spec.testValues, port: Int(args[i + 2])!,
         access: "session",
         http: spec.id == "http"
           ? HTTPConfig(hosts: [
             HTTPDomain(input: "orders.test", origin: "https://orders.example.com")
-          ]) : nil)
+          ]) : nil, sshHostKey: spec.id == "ssh" ? Data(repeating: 42, count: 32) : nil)
     }
+    let sqlIndex = profiles.firstIndex { $0.kind == "trino" }!
+    profiles[sqlIndex].capture = try CaptureSettings(root: scratch.path, mode: "sync")
+      .verified(for: "trino")
     func check(_ ok: Bool, _ reason: String) throws {
       if !ok { throw Failure(reason) }
     }
@@ -116,6 +125,17 @@ import Foundation
     try check(prompts.count == previousPrompts + 2 && prompts.last!.contains(trino.name), "detail log authorization")
     let secret = "sample-local-debug"
     try check(try probeHTTP(trino.port, app: "test", token: secret) == 42001, "unexpected test response")
+    // The request must be recorded before attempting the deliberately offline upstream.
+    let credential = first[trino.name]!["session_token"]!
+    let query = "SELECT 'fixture-sql', '\(credential)', 'sample-upstream'"
+    try check(try probeHTTP(trino.port, app: "", token: credential, sql: query) == 42003,
+              "unexpected mock coordinator response")
+    let files = FileManager.default.enumerator(atPath: scratch.appendingPathComponent("trino").path)
+    guard let eventFile = (files?.allObjects as? [String])?.first(where: { $0.hasSuffix(".jsonl") })
+    else { throw Failure("missing Trino recording") }
+    let events = try String(contentsOf: scratch.appendingPathComponent("trino/" + eventFile), encoding: .utf8)
+    try check(events.contains("fixture-sql") && !events.contains(credential)
+              && !events.contains("sample-upstream"), "unmasked recording")
     let lines = try debug(.read).lines
     try check(!lines.isEmpty && !lines.joined().contains(secret), "missing log or leaked credential")
     let listing = try service.handle(Request(action: "status"), cli: true, pid: pid)
@@ -164,7 +184,15 @@ import Foundation
     let cache = profiles.first { $0.kind == "redis" }!
     let second = try workers.open([cache], pid: pid, ttl: 30)
     try check(first["redis"]!["password"] != second["redis"]!["password"], "shared password")
-    try workers.revoke(first["redis"]!["username"]!)
+    // Hold the audit writer to simulate a slow filesystem. Revocation must
+    // still take effect before any subsequent ledger operation is possible.
+    auditWriter.suspend()
+    do {
+      defer { auditWriter.resume() }
+      try workers.revoke(first["redis"]!["username"]!)
+      try check(workers.snapshot().first { $0.name == "redis" }?.sessions.count == 1,
+                "slow audit blocked revocation")
+    }
     let redis = workers.snapshot().first { $0.name == "redis" }
     try check(redis?.sessions == [second["redis"]!["username"]!], "wrong session revoked")
     app.terminate()
@@ -174,6 +202,10 @@ import Foundation
       usleep(20000)
     }
     try check(workers.snapshot().isEmpty, "session survived app exit")
+    let records = try ledger.read().filter { $0.alias == trino.name }
+    for code in [AuditCode.created, .failed, .revoked] {
+      try check(records.contains { $0.code == code }, "missing audit event " + code.rawValue)
+    }
     var fixed = cache
     fixed.localLogin = LocalLogin(username: "orders", password: "fixed-connection-test")
     try expectFailure { try workers.open([fixed], pid: nil, ttl: 60, fixed: true) }

@@ -85,7 +85,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	conn, _ := r.Context().Value(connKey{}).(net.Conn)
 	trace := g.worker.Trace(conn)
 	if conn == nil || r.Host != conn.LocalAddr().String() || r.URL.IsAbs() || r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") != "" ||
-		!g.worker.Sessions.Authorize(conn, "", r.Header.Get("X-KMS-Session")) {
+		!g.authorize(conn, r) {
+		g.worker.AuthFailed(conn)
 		trace.Log("object.local_rejected")
 		w.WriteHeader(http.StatusForbidden)
 		return
@@ -124,6 +125,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			out.Header.Set(name, v)
 		}
 	}
+	flow := g.worker.Flow(conn)
+	start := time.Now()
+	if flow.Enabled() {
+		local := r.Clone(r.Context())
+		if err = flow.HTTPRequest(local, "", key != ""); err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		out.Body = local.Body
+	}
 	if err := g.sign(out, key); err != nil {
 		trace.Log("object.sign_failed")
 		w.WriteHeader(http.StatusBadGateway)
@@ -133,6 +144,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	resp, err := g.Transport.RoundTrip(out)
 	if err != nil {
 		trace.TransportError("object.forward_failed", err)
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	if flow.HTTPResponse(resp, start, key != "" && resp.StatusCode < 400) != nil {
+		resp.Body.Close()
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
@@ -279,7 +295,10 @@ func allowedOSS(r *http.Request, key string) bool {
 				return false
 			}
 		}
-		return r.URL.RawQuery == "" && (r.Method == "GET" || r.Method == "HEAD" || r.Method == "PUT")
+		// AWS SDKs may add a signed operation marker. No other object
+		// query string is allowed, including pre-signed credentials.
+		action := map[string]string{"GET": "GetObject", "HEAD": "HeadObject", "PUT": "PutObject"}[r.Method]
+		return action != "" && (r.URL.RawQuery == "" || r.URL.RawQuery == "x-id="+action)
 	}
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil || r.Method != "GET" || q.Get("list-type") != "2" {

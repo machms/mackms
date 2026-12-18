@@ -2,15 +2,12 @@ package trino
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
-	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/machms/mackms/internal/core"
 )
@@ -25,8 +22,11 @@ const sqlPreview = 4096
 
 // Called only after local authentication, before adding coordinator credentials
 // or opening an upstream connection. The inspected bytes are the forwarded bytes.
-func (g *gateway) inspect(ctx context.Context, out, r *http.Request, trace core.DebugCapture) error {
-	limit := sqlPreview + g.credentials(r).lookahead
+func (g *gateway) inspect(flow *core.Flow, operation *core.Operation, out, r *http.Request, trace core.DebugCapture) error {
+	limit := sqlPreview + g.credentials(r).Lookahead
+	if flow.Enabled() {
+		limit = max(limit, flow.Config().MaxPayloadBytes+flow.Redactor.Lookahead)
+	}
 	if g.policy != nil {
 		select {
 		case g.checking <- struct{}{}:
@@ -41,6 +41,11 @@ func (g *gateway) inspect(ctx context.Context, out, r *http.Request, trace core.
 	if err != nil {
 		trace.Log("trino.read_failed")
 		return err
+	}
+	if flow.Enabled() {
+		if err = flow.OnOperation("QUERY", core.Fields{"sql": string(raw), "catalog": out.Header.Get("X-Trino-Catalog"), "schema": out.Header.Get("X-Trino-Schema")}); err != nil {
+			return err
+		}
 	}
 	if trace.Detail() {
 		g.logSample(trace, r, "sql", raw)
@@ -60,8 +65,8 @@ func (g *gateway) inspect(ctx context.Context, out, r *http.Request, trace core.
 		trace.Log("trino.unresolved_sql")
 		return errUnsupportedSQL
 	}
-	allow, err := g.policy(ctx, info)
-	if err != nil || ctx.Err() != nil {
+	allow, err := operation.CheckPolicy(info.Operation, info, g.policy)
+	if err != nil || out.Context().Err() != nil {
 		trace.Log("trino.policy_failed", "operation", info.Operation)
 		return errPolicy
 	}
@@ -74,37 +79,14 @@ func (g *gateway) inspect(ctx context.Context, out, r *http.Request, trace core.
 	return nil
 }
 
-type masks struct {
-	values    []string
-	lookahead int
-}
-
-func (g *gateway) credentials(r *http.Request) masks {
+func (g *gateway) credentials(r *http.Request) core.Redactor {
 	v := g.r.Config.Values
 	_, password, _ := r.BasicAuth()
 	secrets := []string{v["password"], r.Header.Get("X-KMS-Session"), password, strings.TrimPrefix(r.Header.Get("Authorization"), "Basic ")}
 	if v["auth"] == "PASSWORD" {
 		secrets = append(secrets, base64.StdEncoding.EncodeToString([]byte(v["username"]+":"+v["password"])))
 	}
-	var m masks
-	for _, secret := range secrets {
-		if secret == "" {
-			continue
-		}
-		var buf bytes.Buffer
-		enc := json.NewEncoder(&buf)
-		enc.SetEscapeHTML(false)
-		_ = enc.Encode(secret)
-		escaped, _ := json.Marshal(secret)
-		for _, variant := range []string{secret, buf.String()[1 : buf.Len()-2], string(escaped[1 : len(escaped)-1]), strings.ReplaceAll(secret, "'", "''")} {
-			if !slices.Contains(m.values, variant) {
-				m.values = append(m.values, variant)
-				m.lookahead = max(m.lookahead, len(variant))
-			}
-		}
-	}
-	slices.SortFunc(m.values, func(a, b string) int { return len(b) - len(a) })
-	return m
+	return core.NewRedactor(secrets...)
 }
 
 func (g *gateway) logSample(trace core.DebugCapture, r *http.Request, key string, raw []byte) {
@@ -129,32 +111,6 @@ func (g *gateway) logSample(trace core.DebugCapture, r *http.Request, key string
 	// SQL and rows can themselves contain sensitive business data. Never add
 	// authentication headers, and mask exact echoes of known credentials.
 	m := g.credentials(r)
-	// Identify credentials crossing the cut before masking the visible portion.
-	value := string(raw[:min(len(raw), limit+m.lookahead)])
-	cut := min(len(value), limit)
-	for _, secret := range m.values {
-		for offset := 0; offset < cut; {
-			at := strings.Index(value[offset:], secret)
-			if at < 0 {
-				break
-			}
-			start := offset + at
-			offset = start + len(secret)
-			if start < cut && offset > cut {
-				cut = start
-			}
-		}
-	}
-	for cut > 0 && cut < len(value) && !utf8.RuneStart(value[cut]) {
-		cut--
-	}
-	value = value[:cut]
-	for _, secret := range m.values {
-		value = strings.ReplaceAll(value, secret, "[redacted]")
-	}
-	length := min(len(value), limit)
-	for length > 0 && length < len(value) && !utf8.RuneStart(value[length]) {
-		length--
-	}
-	trace.LogDetail("trino.sample", "field", key, "truncated", len(raw) > cut || length < len(value), "text", value[:length])
+	value, cut := m.Trim(string(raw), limit)
+	trace.LogDetail("trino.sample", "field", key, "truncated", cut, "text", value)
 }

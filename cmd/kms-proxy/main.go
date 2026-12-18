@@ -48,7 +48,9 @@ func run(in io.Reader, out io.Writer) {
 	for {
 		var q struct {
 			core.Grant
-			Mode string
+			Mode     string
+			Approval uint32
+			Allow    bool
 		}
 		if err := dec.Decode(&q); err != nil {
 			if err != io.EOF {
@@ -84,6 +86,44 @@ func run(in io.Reader, out io.Writer) {
 				return
 			}
 			continue
+		case "approval":
+			if ack(r.PendingApproval()) != nil {
+				return
+			}
+			continue
+		case "answer":
+			if ack(flag(r.AnswerApproval(q.Approval, q.Allow))) != nil {
+				return
+			}
+			continue
+		case "lock-approvals", "unlock-approvals":
+			if ack(flag(r.LockApprovals(q.Action == "lock-approvals"))) != nil {
+				return
+			}
+			continue
+		case "auth-failures":
+			if ack(r.AuthFailures()) != nil {
+				return
+			}
+			continue
+		case "host-failures":
+			if ack(r.HostFailures()) != nil {
+				return
+			}
+			continue
+		case "capture-drops":
+			if ack(r.Drops()) != nil {
+				return
+			}
+			continue
+		case "shutdown":
+			// The supervisor only reads these final counters after signalling
+			// every worker to stop. EOF remains a valid fallback.
+			r.Close()
+			if ack(r.AuthFailures()) == nil {
+				_ = ack(r.HostFailures())
+			}
+			return
 		case "status":
 		default:
 			valid = false
@@ -96,4 +136,11 @@ func run(in io.Reader, out io.Writer) {
 			return
 		}
 	}
+}
+
+func flag(v bool) uint32 {
+	if v {
+		return 1
+	}
+	return 0
 }

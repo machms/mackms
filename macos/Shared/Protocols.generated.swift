@@ -28,6 +28,32 @@ let protocolList: [ProtocolSpec] = [
       InputField(key: "username", labelText: ("用户名", "Username"), type: .string, required: true, target: true),
       InputField(key: "password", labelText: ("密码", "Password"), type: .password, required: true, sensitive: true),
       InputField(key: "database", labelText: ("默认数据库", "Default Database"), type: .string, required: false),
+      InputField(key: "local_tls", labelText: ("本地 TLS（临时证书）", "Local TLS (temporary certificate)"), type: .select, required: false, options: ["enabled", "disabled"]),
+    ],
+    local: [
+      ("host", .loopback_host),
+      ("port", .listen_port),
+      ("username", .session_id),
+      ("password", .session_secret),
+    ]),
+  ProtocolSpec(
+    id: "ssh", nameText: ("SSH", "SSH"), category: "terminal", icon: "terminal",
+    defaultPort: 12222, envPrefix: "SSH", accessModes: ["session", "loopback"],
+    hintText: ("使用密码或私钥。指纹留空时校验 known_hosts。默认允许终端、exec 和 SFTP，转发需指定目标。", "Use a password or private key. A blank fingerprint uses known_hosts. Shell, exec and SFTP default to enabled. Forwarding requires a target list."),
+    fields: [
+      InputField(key: "host", labelText: ("上游主机", "Upstream Host"), type: .string, required: true, target: true),
+      InputField(key: "port", labelText: ("上游端口", "Upstream Port"), type: .port, required: true, target: true, preset: "22"),
+      InputField(key: "username", labelText: ("用户名", "Username"), type: .string, required: true, target: true),
+      InputField(key: "password", labelText: ("密码", "Password"), type: .password, required: false, sensitive: true),
+      InputField(key: "fingerprint", labelText: ("主机 SHA256 指纹", "Host SHA256 fingerprint"), type: .string, required: false, target: true, pattern: "SHA256:[A-Za-z0-9+/]{43}"),
+      InputField(key: "private_key", labelText: ("私钥（PEM 或 Base64）", "Private key (PEM or Base64)"), type: .password, required: false, sensitive: true),
+      InputField(key: "passphrase", labelText: ("私钥口令", "Key passphrase"), type: .password, required: false, sensitive: true),
+      InputField(key: "certificate", labelText: ("SSH 用户证书", "SSH user certificate"), type: .password, required: false, sensitive: true),
+      InputField(key: "jump_hosts", labelText: ("跳板机链（JSON 数组）", "Jump hosts (JSON array)"), type: .password, required: false, target: true, sensitive: true),
+      InputField(key: "shell", labelText: ("交互终端", "Interactive terminal"), type: .select, required: false, options: ["enabled", "disabled"]),
+      InputField(key: "exec", labelText: ("远程命令", "Remote commands"), type: .select, required: false, options: ["enabled", "disabled"]),
+      InputField(key: "sftp", labelText: ("文件传输", "File transfer"), type: .select, required: false, options: ["enabled", "disabled"]),
+      InputField(key: "forwards", labelText: ("转发白名单（host:port）", "Forward targets (host:port)"), type: .host_list, required: false, target: true, maxItems: 32),
     ],
     local: [
       ("host", .loopback_host),
@@ -71,6 +97,8 @@ let protocolList: [ProtocolSpec] = [
     local: [
       ("endpoint", .local_http_endpoint),
       ("bucket", .local_bucket),
+      ("access_key_id", .session_id),
+      ("secret_access_key", .session_secret),
       ("session_token", .session_secret),
     ]),
   ProtocolSpec(
@@ -89,6 +117,8 @@ let protocolList: [ProtocolSpec] = [
     local: [
       ("endpoint", .local_http_endpoint),
       ("bucket", .local_bucket),
+      ("access_key_id", .session_id),
+      ("secret_access_key", .session_secret),
       ("session_token", .session_secret),
     ]),
   ProtocolSpec(

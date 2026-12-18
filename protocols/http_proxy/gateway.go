@@ -228,6 +228,45 @@ func validRequestHeaders(h http.Header) bool {
 	return true
 }
 
+func (t *transaction) captureFlow(f *core.Flow) *core.Flow {
+	if !f.Enabled() {
+		return f
+	}
+	var values []string
+	for _, v := range t.snapshot {
+		values = append(values, v.Text)
+	}
+	for _, v := range t.changes {
+		values = append(values, v.Text)
+	}
+	for _, v := range t.local {
+		values = append(values, v)
+	}
+	return f.WithSecrets(values...)
+}
+
+// Templates can insert secrets into arbitrary headers and bodies. Sample
+// the validated client representation while forwarding the rendered bytes.
+func (t *transaction) captureRequest(f *core.Flow, req *http.Request) error {
+	if !f.Enabled() {
+		return nil
+	}
+	original := req.WithContext(req.Context())
+	original.Header = t.headers
+	if t.original == nil {
+		err := f.HTTPRequest(original, t.match.ID, false)
+		req.Body = original.Body
+		return err
+	}
+	original.Body = io.NopCloser(bytes.NewReader(t.original))
+	if err := f.HTTPRequest(original, t.match.ID, false); err != nil {
+		return err
+	}
+	defer original.Body.Close()
+	_, err := io.Copy(io.Discard, original.Body)
+	return err
+}
+
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c, _ := r.Context().Value(connectionKey{}).(net.Conn)
 	h := r.Header
@@ -239,7 +278,12 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		trace.Log("http.error", "code", code)
 		result(w, code, message)
 	}
-	reject := func() { fail(41001, locale.Text("本地应用或会话无效", "Invalid local app or session")) }
+	reject := func() {
+		if g.r != nil {
+			g.r.AuthFailed(c)
+		}
+		fail(41001, locale.Text("本地应用或会话无效", "Invalid local app or session"))
+	}
 	if r.URL.IsAbs() || !strings.HasPrefix(r.RequestURI, "/") || len(h.Values("X-KMS-Session")) != 1 ||
 		r.Method != "GET" && r.Method != "POST" || len(r.Trailer) > 0 || !validRequestHeaders(h) {
 		reject()
@@ -323,6 +367,12 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(41002, locale.Text("输出路径无效", "Invalid output path"))
 		return
 	}
+	flow := t.captureFlow(g.r.Flow(c))
+	start := time.Now()
+	if err := t.captureRequest(flow, r); err != nil {
+		fail(41006, locale.Text("请求录制失败", "Request recording failed"))
+		return
+	}
 	trace.Log("http.forward", "method", r.Method, "matched", m.r != nil, "bytes", r.ContentLength)
 	post := false
 	proxy := httputil.ReverseProxy{
@@ -337,13 +387,21 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ModifyResponse: func(res *http.Response) error {
 			trace.Log("http.response", "status", res.StatusCode, "bytes", res.ContentLength)
 			post = true
+			// Record only status for local acknowledgements, including errors
+			// and rejected compressed responses. The upstream body is private.
+			localAck := m.r != nil && m.r.Response == "local_ack"
+			if localAck {
+				if err := flow.OnOperation("http.status", core.Fields{"status": res.StatusCode, "elapsed_ms": time.Since(start).Milliseconds()}); err != nil {
+					return err
+				}
+			}
 			strip(res.Header)
 			res.Trailer = nil
 			if res.StatusCode < 200 {
 				return errDenied
 			}
 			if m.r == nil {
-				return nil
+				return flow.HTTPResponse(res, start, false)
 			}
 			reply := &response{Status: res.StatusCode, Headers: res.Header}
 			if m.r.Response != "stream" {
@@ -364,7 +422,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if e := t.post(reply); e != nil {
 				return e
 			}
-			if m.r.Response == "local_ack" {
+			if localAck {
 				ack, _ := json.Marshal(envelope(0, "success"))
 				res.StatusCode = 200
 				res.Status = "200 OK"
@@ -372,8 +430,9 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				res.TransferEncoding = nil
 				res.ContentLength = int64(len(ack))
 				res.Body = io.NopCloser(bytes.NewReader(ack))
+				return nil
 			}
-			return nil
+			return t.captureFlow(flow).HTTPResponse(res, start, false)
 		},
 		ErrorHandler: func(_ http.ResponseWriter, _ *http.Request, err error) {
 			if post {

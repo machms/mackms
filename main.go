@@ -17,10 +17,11 @@ import (
 	"github.com/machms/mackms/internal/locale"
 )
 
-var buildVersion = "0.1.13-beta-dev"
+var buildVersion = "0.1.15-beta-dev"
 
 const help = `mkms · MacKMS 本地凭据管理
 
+  mkms ssh 别名 [命令…]
   mkms run -p 配置名 -- 命令 参数…             使用环境配置，-p 等同于 --profile
   mkms run -p orders-dev -- python ./xx.py
   mkms run [--env NAME=kms://别名/字段] [--env-file .env.kms] -- 命令 参数…
@@ -51,6 +52,7 @@ const helpEnglish = `mkms · MacKMS local credential manager
   mkms run SCRIPT                             Read kms.yaml or kms.toml in this directory
   mkms secret add ALIAS [--fields token,secret]
   mkms secret list | info ALIAS | update ALIAS [--fields FIELDS] | remove ALIAS
+  mkms ssh ALIAS [COMMAND...]
   mkms proxy add ALIAS --type TYPE [--port PORT] [--access session|loopback] [--bucket-mode alias|original]
   mkms proxy update ALIAS [--port PORT] [--access session|loopback] [--bucket-mode alias|original]
   mkms proxy list | info ALIAS | remove ALIAS
@@ -100,6 +102,7 @@ type runtimeInfo struct {
 	Sessions                       []string
 }
 type reply struct {
+	SSHPublicKey      []byte
 	Error             string
 	Profiles          []summary
 	ProfileRefs       references
@@ -113,6 +116,10 @@ type client func(request) (reply, error)
 func main() {
 	locale.ConfigureCLI(systemLanguage)
 	if err := cli(os.Args[1:], call); err != nil {
+		var status *exec.ExitError
+		if errors.As(err, &status) && status.ExitCode() > 0 {
+			os.Exit(status.ExitCode())
+		}
 		fmt.Fprintln(os.Stderr, "mkms:", err)
 		os.Exit(1)
 	}
@@ -122,6 +129,9 @@ func cli(args []string, send client) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
 		fmt.Println(locale.Text(help, helpEnglish))
 		return nil
+	}
+	if args[0] == "ssh" {
+		return sshCommand(args[1:], send)
 	}
 	if args[0] == "run" {
 		return run(args[1:], send)

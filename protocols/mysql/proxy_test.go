@@ -1,6 +1,8 @@
 package mysql
 
 import (
+	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"fmt"
 	"net"
@@ -12,8 +14,29 @@ import (
 
 	"github.com/go-mysql-org/go-mysql/client"
 	"github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/packet"
 	"github.com/go-mysql-org/go-mysql/server"
 )
+
+func TestClientDisconnectCancelsUnsentQuery(t *testing.T) {
+	local, peer := net.Pipe()
+	defer local.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	commands := readCommands(ctx, cancel, &server.Conn{Conn: packet.NewConn(local)})
+	go func() {
+		_, _ = peer.Write([]byte{2, 0, 0, 0, mysql.COM_QUERY, '1'})
+		peer.Close()
+	}()
+	if msg := <-commands; len(msg) != 6 || msg[4] != mysql.COM_QUERY {
+		t.Fatal("missing query")
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("query still pending after client disconnect")
+	}
+}
 
 type upstreamHandler struct {
 	server.EmptyHandler
@@ -38,6 +61,7 @@ func TestMySQLBridge(t *testing.T) {
 			testMySQLBridge(t, tc.clientDB, tc.defaultDB, tc.wantDB, true, true)
 		})
 	}
+	t.Run("loopback TLS", func(t *testing.T) { testMySQLBridge(t, "", "tls-db", "tls-db", true, true) })
 	t.Run("legacy result format", func(t *testing.T) { testMySQLBridge(t, "", "", "", false, false) })
 	t.Run("incompatible result format", func(t *testing.T) { testMySQLBridge(t, "", "", "", true, false) })
 }
@@ -90,6 +114,9 @@ func testMySQLBridge(t *testing.T, clientDB, defaultDB, wantDB string, clientDep
 	if defaultDB != "" {
 		values["database"] = defaultDB
 	}
+	if defaultDB == "tls-db" {
+		values["local_tls"] = "enabled"
+	}
 	w := core.New(core.Profile{Kind: "mysql", Access: "session", Values: values})
 	w.Roots = x509.NewCertPool()
 	w.Roots.AddCert(tlsServer.Certificate())
@@ -105,6 +132,10 @@ func testMySQLBridge(t *testing.T, clientDB, defaultDB, wantDB string, clientDep
 	connect := func(pass string) (*client.Conn, error) {
 		return client.ConnectWithTimeout(local.Addr().String(), "session", pass, clientDB, 3*time.Second, func(c *client.Conn) error {
 			c.ReadTimeout = 5 * time.Second
+			if defaultDB == "tls-db" {
+				// The fixture is ephemeral. Production upstream verification is exercised separately.
+				c.SetTLSConfig(&tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
+			}
 			if !clientDeprecatesEOF {
 				c.UnsetCapability(mysql.CLIENT_DEPRECATE_EOF)
 			}

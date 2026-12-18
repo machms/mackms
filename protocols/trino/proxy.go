@@ -170,8 +170,12 @@ func (g *gateway) forward(ctx context.Context, r *http.Request, path string, tra
 			out.Header.Set(name, v[field])
 		}
 	}
-	if sql != nil && (g.policy != nil || trace.Detail()) {
-		if err := g.inspect(ctx, out, r, trace); err != nil {
+	var operation *core.Operation
+	if sql != nil && (g.policy != nil || trace.Detail() || g.r.Config.Capture != nil) {
+		c, _ := r.Context().Value(connKey{}).(net.Conn)
+		flow := g.r.Flow(c)
+		operation = flow.BeginOperation(ctx)
+		if err := g.inspect(flow, operation, out, r, trace); err != nil {
 			return nil, err
 		}
 	}
@@ -183,6 +187,9 @@ func (g *gateway) forward(ctx context.Context, r *http.Request, path string, tra
 	}
 	// RoundTrip never follows redirects. Do not replay a SQL submission.
 	trace.Log("trino.forward", "method", r.Method)
+	if operation != nil && !operation.Commit() {
+		return nil, errPolicy
+	}
 	return g.upstream.RoundTrip(out)
 }
 
@@ -196,6 +203,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	grant, ok := g.authorize(r, conn)
 	if !ok || grant == "" {
+		g.r.AuthFailed(conn)
 		trace.Log("trino.auth_failed")
 		reject(w, 42001, locale.Text("Trino 本地认证失败", "Trino local authentication failed"))
 		return
@@ -222,6 +230,8 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if session.Err() != nil {
 		return
 	}
+	started := time.Now()
+	flow := g.r.Flow(conn)
 	res, err := g.forward(ctx, r, link.target, trace)
 	if err != nil {
 		switch err {
@@ -241,6 +251,10 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer res.Body.Close()
 	trace.Log("trino.response", "status", res.StatusCode)
+	if flow.OnOperation("status", core.Fields{"status": res.StatusCode, "elapsed_ms": time.Since(started).Milliseconds()}) != nil {
+		reject(w, 42003, locale.Text("响应录制失败", "Response recording failed"))
+		return
+	}
 	invalid := func() {
 		trace.Log("trino.invalid_response")
 		reject(w, 42004, locale.Text("Trino 返回了无效或不支持的响应", "Invalid or unsupported Trino response"))
@@ -290,6 +304,17 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		invalid()
 		return
+	}
+	if flow.Enabled() && flow.Config().Responses {
+		var summary struct {
+			Stats       struct{ State string }
+			Error       struct{ Message string }
+			UpdateCount int64
+		}
+		if json.Unmarshal(raw, &summary) != nil || flow.OnOperation("result", core.Fields{"query_id": result.links.id, "state": summary.Stats.State, "error": summary.Error.Message, "affected": summary.UpdateCount, "elapsed_ms": time.Since(started).Milliseconds()}) != nil {
+			invalid()
+			return
+		}
 	}
 	localPath, ok := g.queries.advance(session, grant, link, result.links)
 	if !ok {

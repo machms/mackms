@@ -8,9 +8,13 @@ struct ConnectionDraft {
   var login: LocalLogin
   var bucketMode: BucketMode
   var interceptor: SQLInterceptor?
+  var recording: Bool
+  var capture: CaptureSettings
 
   init(_ proxy: Summary) {
     self.proxy = proxy
+    recording = proxy.capture != nil
+    capture = proxy.capture ?? CaptureSettings(responses: proxySpecs[proxy.kind]?.supportsBucketMode == true)
     port = proxy.port.map(String.init) ?? ""
     access = proxy.access ?? defaultAccess
     login = LocalLogin(username: proxy.localUsername ?? "")
@@ -48,10 +52,14 @@ struct ConnectionDraft {
     if spec.supportsBucketMode && bucketMode != (proxy.bucketMode ?? .alias) {
       q.bucketMode = bucketMode
     }
-    if proxy.kind == "trino",
+    if recording && capture.root.isEmpty { throw Failure(L("请选择录制目录。","Select a recording folder.")) }
+    if recording != (proxy.capture != nil) || (recording && capture != proxy.capture) {
+      q.capture = recording ? capture : CaptureSettings()
+    }
+    if ["trino","ssh","mysql"].contains(proxy.kind),
        interceptor?.file != proxy.interceptor || interceptor?.digest != proxy.interceptorSHA256 {
       if let interceptor {
-        guard try SQLInterceptor.read(interceptor.file, in: scripts) == interceptor else {
+        guard try SQLInterceptor.read(interceptor.file, in: proxy.kind == "trino" ? scripts : SQLInterceptor.folder(proxy.kind)) == interceptor else {
           throw Failure(L("脚本已修改，请刷新并重新载入。", "Script changed. Refresh and reload it."))
         }
         q.interceptorSHA256 = interceptor.digest
@@ -64,7 +72,7 @@ struct ConnectionDraft {
       }
       q.localLogin = login
     }
-    guard q.port != nil || q.access != nil || q.localLogin != nil || q.bucketMode != nil || q.interceptor != nil else {
+    guard q.port != nil || q.access != nil || q.localLogin != nil || q.bucketMode != nil || q.interceptor != nil || q.capture != nil else {
       throw Failure(L("配置没有变化。", "No changes to save."))
     }
     return q
@@ -146,6 +154,9 @@ struct ConnectionSettings: View {
       Text(L("Python 使用固定口令时，需 trino 0.340.0 或更高版本，并设置 allow_insecure_auth=True。",
              "For fixed passwords in Python, use trino 0.340.0 or later with allow_insecure_auth=True."))
         .foregroundStyle(.secondary)
+    case "ssh" where draft.access == "session":
+      LabeledContent(L("临时登录", "Temporary login"), value: "mkms ssh " + proxy.name)
+        .textSelection(.enabled)
     case "kafka":
       LabeledContent(L("安全协议", "Security Protocol"), value: "SASL_PLAINTEXT")
       LabeledContent(L("SASL 机制", "SASL Mechanism"), value: "SCRAM-SHA-256")
@@ -158,6 +169,7 @@ struct ConnectionSettings: View {
           Text(L("使用原桶名", "Original name")).tag(BucketMode.original)
           Text(L("别名 files（实验性）", "files alias (experimental)")).tag(BucketMode.alias)
         }.pickerStyle(.segmented)
+        LabeledContent("SigV4 / OSS V4", value: L("固定 AK 为 mackms，SK 为本地令牌", "Fixed AK is mackms, SK is the local token"))
         LabeledContent(L("寻址方式", "Addressing"), value: "Path-style")
       }
       if draft.access == "session" {
@@ -217,12 +229,15 @@ struct ConnectionSettings: View {
       }
       Form {
         Section(L("客户端设置", "Client Settings")) { clientSettings }
-        if proxy.kind == "trino" {
+        if CaptureSettings.supports(proxy.kind) {
+          RecordingOptions(kind: proxy.kind, enabled: $draft.recording, settings: $draft.capture)
+        }
+        if ["mysql","ssh","trino"].contains(proxy.kind) {
           if model.needsServiceUpdate {
-            Text(L("请先更新后台服务再配置 SQL 拦截。", "Update the service to configure SQL interception."))
+            Text(L("请先更新后台服务再配置拦截。", "Update the service to configure interception."))
               .foregroundStyle(.orange)
           } else {
-            SQLInterceptorPicker(selected: $draft.interceptor)
+            SQLInterceptorPicker(selected: $draft.interceptor, kind: proxy.kind)
           }
         }
         credentials

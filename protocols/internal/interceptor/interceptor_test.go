@@ -3,7 +3,9 @@ package interceptor
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
+	"github.com/machms/mackms/internal/core"
 	"os"
 	"path/filepath"
 	"strings"
@@ -261,5 +263,16 @@ func TestShippedPolicies(t *testing.T) {
 				t.Errorf("%s %v = %t, %v", name, tc, ok, err)
 			}
 		}
+	}
+}
+
+func TestInteractiveDecision(t *testing.T) {
+	p := &Plugin{helper: python(t), source: "def intercept(ctx): return 'confirm'"}
+	if ok, e := p.Allow(t.Context(), map[string]string{"operation": "exec"}); ok || !errors.Is(e, core.ErrConfirm) {
+		t.Fatalf("confirmation was not requested: %v", e)
+	}
+	p.preview = true
+	if ok, e := p.Allow(t.Context(), map[string]string{}); ok || e == nil || errors.Is(e, core.ErrConfirm) {
+		t.Fatal("preview requested confirmation")
 	}
 }

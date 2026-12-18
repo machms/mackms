@@ -49,7 +49,7 @@ test: check-generated
 	bash scripts/build-python.sh build/test-python -
 	go test -race -count=1 ./...
 	swiftc -module-cache-path build/ModuleCache -target "$$(uname -m)-apple-macos13.0" -parse-as-library -typecheck macos/Shared/*.swift macos/App/*.swift
-	swiftc -module-cache-path build/ModuleCache -parse-as-library macos/Shared/*.swift macos/Daemon/{Service,ProtocolValidation,Proxies,Vault}.swift scripts/ProtocolFixtures.swift scripts/TestVault.swift scripts/ServiceTests.swift -o build/service-tests
+	swiftc -module-cache-path build/ModuleCache -parse-as-library macos/Shared/*.swift macos/Daemon/{Audit,Service,ProtocolValidation,Proxies,Vault}.swift scripts/ProtocolFixtures.swift scripts/TestVault.swift scripts/ServiceTests.swift -o build/service-tests
 	build/service-tests
 	swiftc -module-cache-path build/ModuleCache -parse-as-library macos/Shared/*.swift macos/App/Manager.swift scripts/ManagerTests.swift -o build/manager-tests
 	build/manager-tests
@@ -71,7 +71,7 @@ trino-test: check-generated
 	TRINO_TEST_PYTHON=python uv run --isolated --no-project --with trino==$(TRINO_CLIENT_VERSION) go test -race -count=1 ./protocols/trino
 
 worker-test: check-generated
-	swiftc -module-cache-path build/ModuleCache -parse-as-library macos/Shared/*.swift macos/Daemon/{Service,ProtocolValidation,Proxies,Vault}.swift scripts/ProtocolFixtures.swift scripts/TestVault.swift scripts/HTTPIntegrationTests.swift scripts/WorkerTests.swift -o build/worker-tests
+	swiftc -module-cache-path build/ModuleCache -parse-as-library macos/Shared/*.swift macos/Daemon/{Audit,Service,ProtocolValidation,Proxies,Vault}.swift scripts/ProtocolFixtures.swift scripts/TestVault.swift scripts/HTTPIntegrationTests.swift scripts/WorkerTests.swift -o build/worker-tests
 	python3 scripts/worker_test.py
 	python3 scripts/preview_test.py
 

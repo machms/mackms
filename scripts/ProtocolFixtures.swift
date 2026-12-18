@@ -9,6 +9,7 @@ extension ProtocolSpec {
       "bucket": "example-bucket", "endpoint": "oss-cn-hangzhou.aliyuncs.com",
       "brokers": "localhost:1,localhost:2", "mechanism": "SCRAM-SHA-256",
     ]
+    if id == "ssh" { return ["host":"127.0.0.1", "port":"22", "username":"tester", "password":"ssh-sample"] }
     return Dictionary(
       uniqueKeysWithValues: fields.filter(\.required).map {
         ($0.key, samples[$0.key] ?? $0.options.first ?? "sample-upstream")

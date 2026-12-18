@@ -26,10 +26,11 @@ signal(SIGPIPE, SIG_IGN)
 let application = NSApplication.shared
 application.setActivationPolicy(.accessory)
 let service = Service(
-  vault: Vault(group: group, service: bundle + ".profiles"), proxies: Proxies(team: team))
+  vault: Vault(group: group, service: bundle + ".profiles"), proxies: Proxies(team: team, audit: AuditLedger()))
 let agent = Agent(team: team, bundle: bundle, service: service)
 func shutdown() -> Never {
   service.lock()
+  service.proxies.audit?.flush()
   exit(0)
 }
 signal(SIGTERM, SIG_IGN)

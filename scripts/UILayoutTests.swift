@@ -602,7 +602,14 @@ import SwiftUI
         precondition(LocalLogin(username: user, password: "a b").issue(for: spec.id) != nil)
         precondition(LocalLogin(username: user, password: "口令").issue(for: spec.id) != nil)
       }
-      if spec.supportsBucketMode || spec.id == "trino" {
+      precondition(settings.capture.responses == spec.supportsBucketMode)
+      if spec.id == "ssh" {
+        var recorded = p
+        recorded.capture = CaptureSettings(root: "/Users/example/Recordings")
+        try render(ConnectionSettings(proxy: recorded.summary, copy: { _ in }),
+                   "recording-ssh", 540, 680, false)
+      }
+      if spec.supportsBucketMode || ["trino", "ssh", "mysql"].contains(spec.id) {
         let height: CGFloat = spec.id == "trino" ? 640 : 590
         try render(Editor(EditItem(original: nil, kind: spec.id)), "new-\(spec.id)", 520, height, false)
         p.values = Dictionary(uniqueKeysWithValues: spec.fields.filter { spec.id == "trino" || $0.required }

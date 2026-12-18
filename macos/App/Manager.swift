@@ -19,7 +19,7 @@ func exchange(
   connection.resume()
   defer { connection.invalidate() }
   let unavailable = Reply(error: L("无法连接已验签的后台服务", "Could not connect to the verified background service."))
-  let timedOut = Reply(error: L("后台服务响应超时。", "The background service timed out."))
+  let timedOut = Reply(error: L("后台服务响应超时。", "The background service timed out."), timedOut: true)
   // A stale LaunchAgent can hold a Mach port without ever replying. Bound the
   // handshake and status poll, but allow authenticated operations to finish.
   let deadline = DispatchTime.now() + timeout
@@ -112,6 +112,7 @@ private let serviceErrorDomain = "SMAppServiceErrorDomain"  // The exported cons
   private let replaceService: () async throws -> Void
   private let request: (Request, String) async -> Reply
   private var refreshID: UUID?
+  private var missedStatus = false
   private var generation = 0
   private var locking = false
 
@@ -294,6 +295,13 @@ private let serviceErrorDomain = "SMAppServiceErrorDomain"  // The exported cons
     let reply = await request(Request(action: "status"), team)
     guard refreshID == id else { return }
     refreshID = nil
+    // Preserve the editor on a transient status timeout. An explicit lock
+    // or disconnect still invalidates the workspace immediately.
+    if connected, reply.timedOut == true, !missedStatus, !locked {
+      missedStatus = true
+      return
+    }
+    missedStatus = false
     connectionError = reply.error
     connected = reply.error == nil
     if reply.locked == true {
@@ -314,6 +322,20 @@ private let serviceErrorDomain = "SMAppServiceErrorDomain"  // The exported cons
     environments = reply.environments ?? []
     running = reply.running ?? []
   }
+  func audit(clear: Bool) async throws -> [AuditEntry] {
+    guard !busy, connected, !locked, !locking, !installingApplication, !pollingPaused else {
+      throw Failure(L("请先解锁并等待当前操作完成。", "Unlock MacKMS and wait for the current operation to finish."))
+    }
+    let epoch = generation
+    refreshID = nil
+    busy = true
+    defer { if generation == epoch { busy = false } }
+    let result = await request(Request(action: clear ? "clear-audit" : "audit"), team)
+    guard !Task.isCancelled, connected, !locked, !locking, generation == epoch, let rows = result.audit
+    else { throw Failure(result.error ?? L("无法读取审计记录。", "Cannot read audit history.")) }
+    return rows
+  }
+
   func httpConfig(for original: Summary) async throws -> HTTPConfig {
     guard !pollingPaused, !installingApplication else {
       throw Failure(L("请先重新连接后台服务。", "Reconnect to the background service first."))

@@ -224,6 +224,28 @@ private final class TestPeer: NSObject, NSXPCListenerDelegate, KMSAPI {
     let runtime = RuntimeInfo(
       id: "active", name: "analytics", kind: "trino", port: 18082, access: "session",
       connections: 0, source: "test", started: 10, expires: 20, sessions: [])
+    let audit = Fixture()
+    let auditModel = Manager(serviceStatus: { .enabled }, expectedBuild: nil, request: { request, _ in
+      if request.action == "status", audit.delay.isEmpty { return Reply(running: [runtime]) }
+      return await audit.send(request)
+    })
+    await auditModel.refresh()
+    audit.delay = "status"
+    let slowPoll = Task { await auditModel.refresh() }
+    await audit.waitForRequest()
+    audit.resume(Reply(error: "timeout", timedOut: true))
+    await slowPoll.value
+    precondition(auditModel.connected && auditModel.running.count == 1)
+    audit.delay = "clear-audit"
+    let clear = Task { try? await auditModel.audit(clear: true) }
+    await audit.waitForRequest()
+    precondition(auditModel.busy)
+    await auditModel.refresh()
+    precondition(audit.actions.last == "clear-audit")
+    auditModel.screenLocked()
+    audit.resume(Reply(audit: []))
+    let cleared = await clear.value
+    precondition(cleared == nil && auditModel.locked && !auditModel.busy && auditModel.running.isEmpty)
     let debug = Fixture()
     let logModel = Manager(serviceStatus: { .enabled }, expectedBuild: nil, request: { request, _ in
       if request.action == "status" { return Reply(running: [runtime]) }

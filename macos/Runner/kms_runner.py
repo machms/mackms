@@ -124,13 +124,16 @@ def execute(job, read, send):
         return
 
     # One request per process. Interceptors only receive protocol metadata
-    # and can reply with a single boolean, without any host RPC capability.
+    # and can allow, deny or request local confirmation. There is no host RPC.
     if job["phase"] == "intercept":
         if type(job["input"]) is not dict:
             raise TypeError
         namespace = {"__name__": "kms_interceptor"}
         exec(compile(job["source"], "<script>", "exec"), namespace)
         decision = namespace["intercept"](job["input"])
+        if type(decision) is str and decision == "confirm" and job.get("confirmation") is True:
+            send(decision)
+            return
         if decision is not True and decision is not False:
             raise TypeError
         send(decision)

@@ -41,6 +41,10 @@ func TestControlPipe(t *testing.T) {
 {"action":"grant","id":"expired","secret":"unused","expires":1}
 {"action":"revoke","id":"one"}
 {"action":"unsupported"}
+{"action":"lock-approvals"}
+{"action":"answer","approval":42,"allow":true}
+{"action":"unlock-approvals"}
+{"action":"shutdown"}
 `, port)
 	var out bytes.Buffer
 	run(strings.NewReader(input), &out)
@@ -52,7 +56,7 @@ func TestControlPipe(t *testing.T) {
 		}
 		got = append(got, v)
 	}
-	if !slices.Equal(got, []uint32{0, 0, 0, failure, 0, failure, failure, failure, 0, failure}) {
+	if !slices.Equal(got, []uint32{0, 0, 0, failure, 0, failure, failure, failure, 0, failure, 0, 0, 0, 0, 0}) {
 		t.Fatal("control response", got)
 	}
 	reopened, err := net.Listen("tcp4", l.Addr().String())

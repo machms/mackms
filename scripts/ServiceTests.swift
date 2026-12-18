@@ -33,6 +33,13 @@ private final class PendingAuthentication: LAContext {
       finished.signal()
     }
     precondition(context.started.wait(timeout: .now() + 2) == .success)
+    let polled = DispatchSemaphore(value: 0)
+    service.queue(for: "status").async {
+      let result = service.response(to: Request(action: "status"), cli: false, pid: getpid())
+      precondition(result.locked == false)
+      polled.signal()
+    }
+    precondition(polled.wait(timeout: .now() + 2) == .success, "status blocked by authorization")
     service.lock()
     precondition(finished.wait(timeout: .now() + 2) == .success)
     precondition(store.items.isEmpty)
@@ -354,7 +361,113 @@ private final class PendingAuthentication: LAContext {
     precondition(!reasons.contains { $0.contains(login.password) })
   }
 
+  private static func testAuditAndRecording() throws {
+    let base = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+      .appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: base, withIntermediateDirectories: false,
+      attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: base) }
+    let ledger = AuditLedger(folder: base.appendingPathComponent("audit"), limit: 4096)
+    let store = TestVault()
+    var allow = true
+    let service = Service(vault: store, proxies: Proxies(team: "TEST",audit: ledger)) { _ in
+      if !allow { throw Failure("cancel") }
+    }
+    func run(_ q: Request, cli: Bool = false) -> Reply {
+      service.response(to: q,cli: cli,pid: getpid())
+    }
+    let secret = "never-write-this-value"
+    let item = Profile(name: "example",kind: "env",values: ["token":secret])
+    store.items[item.name] = item
+    let launch = Request(action: "run",refs: ["ITEM":"kms://example/token"],argv:["/bin/true",secret],cwd:"/tmp")
+    allow = false
+    precondition(run(launch,cli:true).error != nil)
+    allow = true
+    precondition(run(launch,cli:true).env?["ITEM"] == secret)
+    let target = Profile(name: "server",kind: "ssh",
+      values:["host":"private-hostname","username":"private-login","password":secret,"port":"22"],port:12222,access:"session")
+    let ssh = proxySpecs["ssh"]!
+    let hop = #"{"host":"relay.test","username":"user","password":"fixture"}"#
+    var fixture = target.values
+    fixture["jump_hosts"] = "[\(hop)]"
+    try ssh.validate(fixture, previous: nil, changes: fixture)
+    for invalid in ["[]", "[{}]", "[" + Array(repeating: hop, count: 5).joined(separator: ",") + "]"] {
+      fixture["jump_hosts"] = invalid
+      precondition((try? ssh.validate(fixture, previous: nil, changes: fixture)) == nil)
+    }
+    store.items[target.name] = target
+    let settings = CaptureSettings(root: base.path)
+    var change = Request(action:"update-connection",name:target.name,version:target.version,capture:settings)
+    precondition(run(change,cli:true).error != nil)
+    allow = false
+    precondition(run(change).error != nil && store.items[target.name]?.capture == nil)
+    allow = true
+    if let message = run(change).error { fatalError(message) }
+    let saved = try store.get(target.name)
+    precondition(saved.capture?.inode != nil && saved.capture?.input == false)
+    change.version = saved.version
+    let link = base.appendingPathComponent("link")
+    try FileManager.default.createSymbolicLink(at:link,withDestinationURL:base)
+    change.capture?.root = link.path
+    precondition(run(change).error != nil)
+    let read = Request(action:"audit")
+    precondition(run(read,cli:true).error != nil)
+    let rows = try ledger.read()
+    precondition(rows.map(\.code) == [.capture,.modified,.approved,.denied])
+    let text = String(decoding: try JSONEncoder().encode(rows),as:UTF8.self)
+    precondition(!text.contains(secret) && !text.contains("private-hostname") && !text.contains("private-login"))
+    allow = false
+    precondition(run(Request(action: "ssh", name: target.name), cli: true).error != nil)
+    allow = true
+    let rejected = try ledger.read().first
+    precondition(rejected?.code == .sshDenied && rejected?.success == false)
+    // Authenticated requests are not successful until the worker accepts the exact ID.
+    let operation = UInt32(2) << 24 | 7
+    for outcome in [AuditCode.confirmationExpired, .deliveryFailed, .confirmed] {
+      service.enqueueApproval(ApprovalRequest(profile: target.summary, id: operation, current: { true }) { accepted in
+        precondition(accepted)
+        return outcome
+      })
+      service.work.sync {}
+      let entry = try ledger.read().first
+      precondition(entry?.code == outcome && entry?.success == (outcome == .confirmed))
+    }
+    service.work.suspend()
+    service.enqueueApproval(ApprovalRequest(profile: target.summary, id: operation, current: { false }) { accepted in
+      precondition(!accepted, "invalidated queued request")
+      return .confirmationExpired
+    })
+    service.lockForScreen()
+    precondition(run(Request(action: "unlock")).locked == false)
+    service.work.resume()
+    service.work.sync {}
+    let expired = try ledger.read().first
+    precondition(expired?.code == .confirmationExpired)
+    let pending = PendingAuthentication()
+    let blocked = Service(vault: store, proxies: Proxies(team: "TEST", audit: ledger), makeContext: { pending })
+    blocked.enqueueApproval(ApprovalRequest(profile: target.summary, id: operation, current: { true }) { accepted in
+      precondition(!accepted, "lock during authentication")
+      return .declined
+    })
+    precondition(pending.started.wait(timeout: .now() + 2) == .success)
+    blocked.lockForScreen()
+    blocked.work.sync {}
+    let declined = try ledger.read().first
+    precondition(declined?.code == .declined && declined?.success == false)
+    for _ in 0..<50 { ledger.record(.failed,target.summary,caller:nil) }
+    let rotated = try ledger.read()
+    precondition(rotated.count < 50 && !rotated.isEmpty)
+    allow = false
+    precondition(run(Request(action:"clear-audit")).error != nil)
+    allow = true
+    precondition(run(Request(action:"clear-audit")).error == nil)
+    precondition(run(read).audit?.isEmpty == true)
+    service.lock()
+    precondition(run(read).error != nil)
+  }
+
   static func main() throws {
+    try testAuditAndRecording()
     try AppLanguage.$current.withValue(.chinese) {
       try testService()
       try testEnglishRequests()
@@ -996,7 +1109,7 @@ private final class PendingAuthentication: LAContext {
     precondition(permanent.values["expires"] == nil && permanent.values["token"] == nil)
     let conn = proxySpecs["s3"]!.localValues(port: 19001, grant: "local", secret: "only")
     precondition(
-      conn == ["endpoint": "http://127.0.0.1:19001", "bucket": "files", "session_token": "only"])
+      conn == ["endpoint": "http://127.0.0.1:19001", "bucket": "files", "session_token": "only", "access_key_id":"local", "secret_access_key":"only"])
 
     for kind in ["s3", "aliyun-oss"] {
       var explicit = sample(kind)

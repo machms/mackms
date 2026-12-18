@@ -112,7 +112,9 @@ struct Profile: Codable {
   var localLogin: LocalLogin?
   // Absent on older object-storage profiles, which always used the files alias.
   var bucketMode: BucketMode?
-  // A Trino policy is pinned to the script approved in Connection Settings.
+  var capture: CaptureSettings?
+  var sshHostKey: Data?
+  // A protocol policy is pinned to the script approved in Connection Settings.
   var interceptor: String?
   var interceptorSHA256: String?
   // Assigned only to an authorized, in-memory worker launch.
@@ -126,7 +128,7 @@ struct Profile: Codable {
       name: name, kind: kind, fields: values.keys.sorted(), port: port, access: access,
       version: version, group: http?.group, detail: http?.summary,
       localUsername: localLogin?.username,
-      bucketMode: bucketMode, interceptor: interceptor, interceptorSHA256: interceptorSHA256)
+      bucketMode: bucketMode, capture: capture, interceptor: interceptor, interceptorSHA256: interceptorSHA256)
   }
 }
 
@@ -142,6 +144,7 @@ struct Summary: Codable, Identifiable {
   var detail: String?
   var localUsername: String?
   var bucketMode: BucketMode?
+  var capture: CaptureSettings?
   var interceptor: String?
   var interceptorSHA256: String?
 }
@@ -171,6 +174,9 @@ struct RuntimeInfo: Codable, Identifiable {
   var fixedSession: String?
   var untilShutdown: Bool?
   var debugMode: DebugCommand?
+  var recording: Bool?
+  var dropped: Int?
+  var hostRejected: Bool?
 }
 
 struct Request: Codable {
@@ -198,10 +204,12 @@ struct Request: Codable {
   var interceptor: String?
   var interceptorSHA256: String?
   var debugMode: DebugCommand?
+  var capture: CaptureSettings?
 }
 
 struct Reply: Codable {
   var error: String?
+  var timedOut: Bool?
   var profiles: [Summary]?
   var running: [RuntimeInfo]?
   var locked: Bool?
@@ -212,6 +220,8 @@ struct Reply: Codable {
   var serviceBuild: String?
   var hasRunningProxies: Bool?
   var debug: DebugSnapshot?
+  var audit: [AuditEntry]?
+  var sshPublicKey: Data?
 }
 
 @objc(KMSAPI) protocol KMSAPI {

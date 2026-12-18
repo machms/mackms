@@ -2,14 +2,16 @@ package mysql
 
 import (
 	"bytes"
+	"context"
+	"crypto/tls"
 	"errors"
-	"io"
 	"net"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/machms/mackms/internal/core"
+	"github.com/machms/mackms/protocols/internal/interceptor"
 
 	"github.com/go-mysql-org/go-mysql/client"
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -42,6 +44,7 @@ func (s *mysqlSession) GetCredential(name string) (server.Credential, bool, erro
 	return server.Credential{Passwords: []string{value}, AuthPluginName: mysql.AUTH_NATIVE_PASSWORD}, found, nil
 }
 func (s *mysqlSession) OnAuthFailure(*server.Conn, error) {
+	s.owner.AuthFailed(s.local)
 	s.owner.Trace(s.local).Log("mysql.local_auth_failed")
 }
 
@@ -97,12 +100,27 @@ func (s *mysqlSession) OnAuthSuccess(local *server.Conn) error {
 }
 
 func Start(w *core.Runtime, l net.Listener) error {
-	core.ServeTCP(l, func(c net.Conn) { handle(w, c) })
+	var localTLS *tls.Config
+	var policy *interceptor.Plugin
+	var err error
+	if w.Config.Values["local_tls"] == "enabled" {
+		localTLS, err = loopbackTLS()
+		if err != nil {
+			return err
+		}
+	}
+	if w.Config.Interceptor != "" {
+		policy, err = interceptor.Load("mysql", w.Config.Interceptor)
+		if err != nil || policy.SHA256() != w.Config.InterceptorSHA256 {
+			return errors.New("invalid MySQL interceptor")
+		}
+	}
+	core.ServeTCP(l, func(c net.Conn) { handle(w, c, localTLS, policy) })
 	return nil
 }
 
-func handle(w *core.Runtime, c net.Conn) {
-	localServer := server.NewServer("8.0.36-kms", mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, nil)
+func handle(w *core.Runtime, c net.Conn, localTLS *tls.Config, policy *interceptor.Plugin) {
+	localServer := server.NewServer("8.0.36-kms", mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, localTLS)
 	localServer.SetInitialStatus(mysql.SERVER_STATUS_AUTOCOMMIT)
 	localServer.SetCapability(mysql.CLIENT_FOUND_ROWS)
 	localServer.MaxAllowedPacket = 16 << 20
@@ -117,20 +135,13 @@ func handle(w *core.Runtime, c net.Conn) {
 	remote := session.remote.Conn.Conn
 	remote.SetDeadline(time.Time{})
 	c.SetDeadline(time.Time{})
-	// Handshakes are complete. Forward binary responses unchanged. Inspect
-	// only the command byte of reassembled requests, never SQL or result data.
-	go func() { io.Copy(c, remote); c.Close() }()
+	state := &statements{owner: session, flow: w.Flow(c), policy: policy, prepared: map[uint32]*preparedStmt{}}
+	go func() { state.relay(local.Conn.Conn, remote); c.Close() }()
 	up := session.remote.Conn
-	for {
-		local.ResetSequence()
-		// Leave space for the upstream packet header while reading, avoiding
-		// an additional full-size copy for large requests.
-		var msg bytes.Buffer
-		msg.Write([]byte{0, 0, 0, 0})
-		if err := local.ReadPacketTo(&msg); err != nil || msg.Len() <= 4 {
-			return
-		}
-		command := msg.Bytes()[4]
+	ctx, cancel := context.WithCancel(w.Sessions.Context(c))
+	defer cancel()
+	for msg := range readCommands(ctx, cancel, local) {
+		command := msg[4]
 		switch command {
 		case mysql.COM_QUIT, mysql.COM_QUERY, mysql.COM_PING, mysql.COM_INIT_DB, mysql.COM_FIELD_LIST,
 			mysql.COM_STMT_PREPARE, mysql.COM_STMT_EXECUTE, mysql.COM_STMT_FETCH, mysql.COM_STMT_CLOSE,
@@ -139,16 +150,46 @@ func handle(w *core.Runtime, c net.Conn) {
 			w.Trace(c).Log("mysql.command_rejected")
 			return // includes COM_CHANGE_USER and replication commands
 		}
+		operation := state.flow.BeginOperation(ctx)
+		if !state.inspect(msg[4:], operation) {
+			w.Trace(c).Log("mysql.command_rejected")
+			return
+		}
 		up.ResetSequence()
-		if up.WritePacket(msg.Bytes()) != nil {
+		if !operation.Commit() || up.WritePacket(msg) != nil {
 			w.Trace(c).Log("mysql.forward_failed")
 			return
 		}
 		if trace := w.Trace(c); trace.Enabled() {
-			trace.Log("mysql.forward", "command", command, "bytes", msg.Len()-4)
+			trace.Log("mysql.forward", "command", command, "bytes", len(msg)-4)
 		}
 		if command == mysql.COM_QUIT {
 			return
 		}
 	}
+}
+
+// Keep reading the client while the serial forwarder awaits approval. EOF
+// cancels that approval even if the grant itself remains active. At most
+// one additional packet can wait on this unbuffered channel.
+func readCommands(ctx context.Context, cancel context.CancelFunc, local *server.Conn) <-chan []byte {
+	commands := make(chan []byte)
+	go func() {
+		defer close(commands)
+		defer cancel()
+		for {
+			local.ResetSequence()
+			var msg bytes.Buffer
+			msg.Write([]byte{0, 0, 0, 0}) // Reserve the upstream packet header.
+			if err := local.ReadPacketTo(&msg); err != nil || msg.Len() <= 4 {
+				return
+			}
+			select {
+			case commands <- msg.Bytes():
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return commands
 }

@@ -229,3 +229,45 @@ func TestLongReplies(t *testing.T) {
 		t.Fatal("long inline reply truncated or exposed a redirect")
 	}
 }
+
+func TestDatabaseReplyOrder(t *testing.T) {
+	d := &database{current: "0"}
+	command := func(s string, want any) {
+		t.Helper()
+		args := strings.Fields(s)
+		if got := d.command(args[0], args); got != want {
+			t.Fatalf("%s: DB %v, want %v", s, got, want)
+		}
+	}
+	reply := func(wire string) {
+		t.Helper()
+		var out bytes.Buffer
+		relayFrames(&out, bufio.NewReader(strings.NewReader(wire)), nil, d)
+		if out.String() != wire {
+			t.Fatal("RESP relay changed response")
+		}
+	}
+	command("SELECT 99", "0")
+	reply("-ERR index out of range\r\n")
+	command("PING", "0")
+	command("SELECT 4", "0")
+	command("GET key", nil)
+	reply(">2\r\n+push\r\n+OK\r\n+PONG\r\n|1\r\n+a\r\n+b\r\n+OK\r\n$-1\r\n")
+	command("MULTI", "4")
+	command("SELECT 6", "4")
+	command("DISCARD", nil)
+	reply("+OK\r\n+QUEUED\r\n+OK\r\n")
+	command("MULTI", "4")
+	command("MGET a b", "4")
+	command("SELECT 7", "4")
+	command("SELECT 99", nil)
+	command("EXEC", nil)
+	reply("+OK\r\n+QUEUED\r\n+QUEUED\r\n+QUEUED\r\n*3\r\n*2\r\n$1\r\nx\r\n$-1\r\n+OK\r\n-ERR invalid DB\r\n")
+	command("PING", "7")
+	reply("+PONG\r\n")
+	command("MULTI", "7")
+	command("SELECT 8", "7")
+	command("EXEC", nil)
+	reply("+OK\r\n+QUEUED\r\n*-1\r\n")
+	command("PING", "7")
+}

@@ -158,7 +158,7 @@ mkms run \
 
 ### 自定义规则
 
-脚本提供 `def intercept(ctx)`。只有返回布尔值 `True` 才会转发原始 SQL。以下规则对每张表分别检查，任意一张不符合都会被拒绝。
+脚本提供 `def intercept(ctx)`。返回 `True` 放行，`False` 拒绝。在线拦截还可返回字符串 `"confirm"`，由本机用户单独批准本次请求。MCP 离线测试只接受布尔结果。以下规则对每张表分别检查，任意一张不符合都会被拒绝。
 
 ```python
 def intercept(ctx):

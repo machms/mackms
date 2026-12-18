@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -347,5 +348,83 @@ func TestDialRestrictions(t *testing.T) {
 	}
 	if _, e := dial(context.Background(), "tcp", "127.0.0.1:80"); e == nil {
 		t.Fatal("loopback")
+	}
+}
+
+func TestCaptureBeforeRenderAndAfterLogin(t *testing.T) {
+	for _, mode := range []string{"sync", "async"} {
+		t.Run(mode, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var st syscall.Stat_t
+			if err = syscall.Stat(root, &st); err != nil {
+				t.Fatal(err)
+			}
+			temp, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			port := temp.Addr().(*net.TCPAddr).Port
+			base := "http://" + temp.Addr().String()
+			temp.Close()
+			cfg := core.Profile{Kind: "http", Name: "capture", Access: "session", Port: port, Capture: &core.CaptureConfig{Root: root, Device: uint64(st.Dev), Inode: st.Ino, Mode: mode, Responses: true, MaxPayloadBytes: 1024, MaxBodyBytes: 512, FileMiB: 1, QuotaMiB: 2, Days: 7}}
+			routes, err := compile(sample())
+			if err != nil {
+				t.Fatal(err)
+			}
+			up := transportFunc(func(r *http.Request) (*http.Response, error) {
+				header := http.Header{"X-Login": {"login-private"}}
+				body := "login-private"
+				if strings.HasSuffix(r.URL.Path, "/confirm") {
+					b, _ := io.ReadAll(r.Body)
+					if !strings.Contains(string(b), "rendered-private") {
+						t.Error("template not rendered")
+					}
+					body = "echo rendered-private"
+					header = http.Header{}
+				} else if r.URL.RawQuery == "bad" {
+					header.Set("Content-Encoding", "gzip")
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Header: header}, nil
+			})
+			r, err := core.Open(cfg, func(r *core.Runtime, l net.Listener) error {
+				g := &gateway{r: r, routes: routes, grants: map[string]*grant{}, upstream: up}
+				ctx, cancel := context.WithCancel(context.Background())
+				g.grants["a"] = &grant{ctx: ctx, cancel: cancel, pool: newPool(), domains: map[string]*scope{"orders": {values: map[string]value{"USER": {Text: "rendered-private"}}}}}
+				r.Revoked = g.revoke
+				g.serve(l)
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			if !r.Grant(core.Grant{ID: "a", Secret: "test-token"}) {
+				t.Fatal("grant")
+			}
+			for _, path := range []string{"/login", "/login?bad", "/eu/orders/42"} {
+				body := ""
+				if path == "/eu/orders/42" {
+					body = `{"items":[{"id":"[[kms:USER]]"}]}`
+				}
+				resp := invoke(t, base, "POST", path, "orders.test", "test-token", body, map[string]string{"Content-Type": "application/json"})
+				b := responseData(t, resp)
+				if (resp.Header.Get("X-KMS-Error") != "") != (path == "/login?bad") || (body != "" && b != "echo rendered-private") {
+					t.Fatal(path, b)
+				}
+			}
+			r.Close()
+			files, _ := filepath.Glob(filepath.Join(root, "http", "capture", "*", "*.jsonl"))
+			if len(files) != 1 {
+				t.Fatal(files)
+			}
+			raw, err := os.ReadFile(files[0])
+			out := string(raw)
+			if err != nil || strings.Contains(out, "-private") || strings.Contains(out, "test-token") || !strings.Contains(out, "[[kms:USER]]") || !strings.Contains(out, "echo [redacted]") || strings.Count(out, "http.status") != 2 {
+				t.Fatalf("capture %v %s", err, out)
+			}
+		})
 	}
 }

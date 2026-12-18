@@ -1,11 +1,12 @@
 import SwiftUI
 
 enum DashboardSelection: Hashable {
-  case active, secrets, profile(String), proxies, group(String), proxy(String, String)
+  case active, audit, secrets, profile(String), proxies, group(String), proxy(String, String)
 
   var page: Page {
     switch self {
     case .active: return .active
+    case .audit: return .audit
     case .secrets, .profile: return .secrets
     case .proxies, .group, .proxy: return .proxies
     }
@@ -242,6 +243,7 @@ struct DashboardSidebar: View {
   var body: some View {
     VStack(spacing: 0) {
       root(.active)
+      root(.audit)
       root(.secrets)
       if available && profilesOpen && !model.environments.isEmpty { profileList }
       root(.proxies)

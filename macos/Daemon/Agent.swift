@@ -22,7 +22,7 @@ final class Client: NSObject, KMSAPI {
     }
     // Stopping access never reads the vault and must not queue behind authentication.
     let urgent = ["lock", "stop", "stop-all", "revoke"].contains(q.action)
-    let queue = urgent ? DispatchQueue.global(qos: .userInitiated) : service.work
+    let queue = urgent ? DispatchQueue.global(qos: .userInitiated) : service.queue(for: q.action)
     queue.async {
       let response = self.service.response(to: q, cli: self.cli, pid: self.pid)
       reply((try? JSONEncoder().encode(response)) ?? Data())

@@ -295,7 +295,7 @@ func TestYAMLSafeMappings(t *testing.T) {
 	const scripts = "version: 1\nscripts: {dev: app}\n"
 	m := references{}
 	_, err := m.script(strings.NewReader(scripts+"proxies:\n  aliyun-oss: {name: files}\n  kafka: {name: events, prefix: MQ}\n"), "dev", "kms.yaml")
-	if err != nil || len(m) != 6 || m["OSS_SESSION_TOKEN"] != "proxy://files/session_token" || m["MQ_BOOTSTRAP_SERVERS"] != "proxy://events/bootstrap_servers" {
+	if err != nil || len(m) != 8 || m["OSS_ACCESS_KEY_ID"] != "proxy://files/access_key_id" || m["OSS_SECRET_ACCESS_KEY"] != "proxy://files/secret_access_key" || m["OSS_SESSION_TOKEN"] != "proxy://files/session_token" || m["MQ_BOOTSTRAP_SERVERS"] != "proxy://events/bootstrap_servers" {
 		t.Fatal("bad template or prefix", err)
 	}
 	for _, bad := range []string{

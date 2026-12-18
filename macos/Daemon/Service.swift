@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import LocalAuthentication
 import Network
@@ -41,6 +42,11 @@ final class Service {
   // Serialize configuration changes, but don't block proxy expiration or
   // immediate lock on a pending authentication dialog.
   let work = DispatchQueue(label: "kms.operations")
+  private let statusWork = DispatchQueue(label: "kms.status")
+
+  func queue(for action: String) -> DispatchQueue {
+    action == "status" ? statusWork : work
+  }
   private let state = NSLock()
   private var generation = 0
   private var locked = false
@@ -54,6 +60,37 @@ final class Service {
     self.proxies = proxies
     self.makeContext = makeContext
     self.authorize = authorize
+    proxies.onConfirmation { [weak self] request in
+      self?.enqueueApproval(request)
+    }
+  }
+
+  func enqueueApproval(_ request: ApprovalRequest) {
+    work.async { [weak self] in
+      guard let self else { _ = request.answer(false); return }
+      let profile = request.profile
+      let (epoch, active) = self.state.withLock { (self.generation, !self.locked) }
+      let category: String
+      switch request.id >> 24 {
+      case 1: category = "SQL"
+      case 2: category = "SSH exec"
+      case 3: category = "SQL PREPARE"
+      case 4: category = "SQL EXECUTE"
+      case 5: category = L("SQL 写入", "SQL write")
+      default: _ = request.answer(false); return
+      }
+      let reason = L("拦截脚本要求确认 \(profile.name) 的单次 \(category) 请求。仅批准自己刚发起的操作。",
+                     "The interceptor requests approval for one \(category) operation on \(profile.name). Only approve your own request.")
+      var result: AuditCode?
+      if active, request.current() {
+        _ = try? self.approved(epoch, reason) {
+          result = request.answer(true)
+          return Reply()
+        }
+      }
+      let code = result ?? request.answer(false)
+      self.proxies.audit?.record(code, profile, caller: nil)
+    }
   }
 
   func lock() {
@@ -71,7 +108,7 @@ final class Service {
     locked = true
     activeAuth?.invalidate()
     activeAuth = nil
-    if stopProxies { proxies.closeAll() } else { proxies.disableDebug() }
+    if stopProxies { proxies.closeAll() } else { proxies.setScreenLock(true) }
   }
 
   // All authorized actions recheck the lock generation before committing.
@@ -110,15 +147,21 @@ final class Service {
   func response(to q: Request, cli: Bool, pid: pid_t) -> Reply {
     let language = AppLanguage(rawValue: q.language ?? "") ?? AppLanguage.system
     return AppLanguage.$current.withValue(language) {
-      do { return try handle(q, cli: cli, pid: pid) } catch {
-        return Reply(
-          error: (error as? Failure)?.message
-            ?? L("本机服务操作失败", "The local service could not complete the request."))
+      let caller = proxies.audit == nil || q.action == "status" ? nil : AuditCaller.process(pid)
+      return AuditCaller.$current.withValue(caller) {
+        do { return try handle(q, cli: cli, pid: pid) } catch {
+          return Reply(
+            error: (error as? Failure)?.message
+              ?? L("本机服务操作失败", "The local service could not complete the request."))
+        }
       }
     }
   }
 
   func handle(_ q: Request, cli: Bool, pid: pid_t) throws -> Reply {
+    guard q.capture == nil || (!cli && q.action == "update-connection") else {
+      throw Failure(L("请在连接参数中配置录制。","Configure recording in Connection Settings."))
+    }
     guard q.debugMode == nil || q.action == "debug" else {
       throw Failure(L("请单独设置调试日志。", "Manage debug logs separately."))
     }
@@ -164,6 +207,7 @@ final class Service {
     state.unlock()
     if q.action == "unlock" {
       return try approved(epoch, L("解锁本机 MacKMS", "Unlock MacKMS on this Mac")) {
+        if locked { proxies.setScreenLock(false) }
         locked = false
         return Reply(locked: false)
       }
@@ -179,6 +223,38 @@ final class Service {
     }
     guard !isLocked else { throw Failure(L("MacKMS 已锁定，请先解锁", "Unlock MacKMS to continue.")) }
     switch q.action {
+    case "ssh":
+      guard cli, let name = q.name, valid(name, alias), let item = try vault.list().first(where: { $0.name == name }),
+        item.kind == "ssh", item.access == "session" else {
+        throw Failure(L("请选择口令认证的 SSH 代理。","Select a session SSH proxy."))
+      }
+      var authorized = false
+      defer { if !authorized { proxies.audit?.record(.sshDenied, item) } }
+      return try approved(epoch,L("连接 SSH 代理 \(name)，授权随客户端退出或 8 小时后失效。",
+                                  "Connect to SSH proxy \(name) until the client exits or 8 hours pass.")) {
+        authorized = true
+        let profile = try vault.get(name)
+        guard profile.kind == "ssh", profile.version == item.version, let seed = profile.sshHostKey
+        else { throw Failure(L("SSH 配置已变更。","SSH profile changed.")) }
+        let key = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
+        let local = try proxies.open([profile],pid:pid,ttl:28800)
+        return Reply(env:local[name],sshPublicKey:key.publicKey.rawRepresentation)
+      }
+    case "audit", "clear-audit":
+      guard !cli, let ledger = proxies.audit else {
+        throw Failure(L("请在应用中查看审计记录。","View audit records in the app."))
+      }
+      if q.action == "clear-audit" {
+        return try approved(epoch,L("清空本机授权审计记录","Clear the local authorization history")) {
+          try ledger.clear()
+          return Reply(audit: [])
+        }
+      }
+      let rows = try ledger.read()
+      state.lock()
+      defer { state.unlock() }
+      guard epoch == generation else { throw Failure(L("服务已锁定","Service locked.")) }
+      return Reply(audit: rows)
     case "debug":
       guard !cli, let id = q.name, let mode = q.debugMode else {
         throw Failure(L("请在应用中查看调试日志。", "View debug logs in the app."))
@@ -234,6 +310,7 @@ final class Service {
         entry.name = newName
         entry.version = UUID().uuidString
         try vault.save(entry, replacing: name)
+        proxies.audit?.record(.modified, entry.summary)
         return Reply()
       }
     case "update-connection", "set-local-login", "remove-local-login", "start-local":
@@ -309,6 +386,7 @@ final class Service {
         ) {
           try vault.delete(name)
           proxies.close([name])
+          if let old { proxies.audit?.record(.deleted, old.summary) }
           return Reply()
         }
       }
@@ -345,6 +423,10 @@ final class Service {
           name: name, kind: "http", values: [:], port: port, access: "session", http: config)
       } else {
         entry = try self.entry(q, name, old)
+      }
+      entry.capture = old?.capture
+      if entry.kind == "ssh" {
+        entry.sshHostKey = old?.sshHostKey ?? Curve25519.Signing.PrivateKey().rawRepresentation
       }
       if entry.access == "session", let login = old?.localLogin {
         entry.localLogin = login
@@ -479,8 +561,16 @@ final class Service {
             "授权请求过长，请减少参数和引用",
             "The authorization request is too long. Use fewer arguments or references."))
       }
+      let secrets = Set(parsed.values.filter { !$0.proxy }.map(\.name))
+      var allowed = false
+      defer {
+        for item in metadata where secrets.contains(item.name) {
+          proxies.audit?.record(allowed ? .approved : .denied, item)
+        }
+      }
       return try approved(epoch, reason) {
         var result = try resolve(parsed, pid: pid)
+        allowed = true
         result.profileRefs = extra
         return result
       }
@@ -500,12 +590,14 @@ final class Service {
 
   private func save(
     _ entry: Profile, replacing original: String?, epoch: Int, reason: String,
-    validate: () throws -> Void = {}
+    captureChanged: Bool = false, validate: () throws -> Void = {}
   ) throws -> Reply {
     try approved(epoch, reason) {
       try validate()
       try vault.save(entry, replacing: original)
       proxies.close([entry.name])
+      proxies.audit?.record(.modified, entry.summary)
+      if captureChanged { proxies.audit?.record(.capture, entry.summary) }
       return Reply()
     }
   }
@@ -622,16 +714,26 @@ final class Service {
       }
     }
     if let script = q.interceptor {
-      guard saved.kind == "trino" else {
-        throw Failure(L("仅 Trino 支持 SQL 拦截脚本。", "SQL interceptors are only available for Trino."))
+      guard ["mysql","trino","ssh"].contains(saved.kind) else {
+        throw Failure(L("此协议不支持拦截脚本。", "This protocol does not support interceptors."))
       }
       entry.interceptor = script.isEmpty ? nil : script
       entry.interceptorSHA256 = q.interceptorSHA256
       if entry.interceptor != saved.interceptor || entry.interceptorSHA256 != saved.interceptorSHA256 {
         changes.append(
-          script.isEmpty ? L("关闭 SQL 拦截", "disable SQL interception")
-            : L("使用 SQL 拦截脚本 \(script)", "use SQL interceptor \(script)"))
+          script.isEmpty ? L("关闭拦截", "disable interception")
+            : L("使用拦截脚本 \(script)", "use interceptor \(script)"))
       }
+    }
+    if let capture = q.capture {
+      entry.capture = capture.root.isEmpty ? nil : try capture.verified(for: saved.kind)
+      if let settings = entry.capture {
+        let scope = [settings.responses ? L("响应","responses") : "", settings.objects ? L("对象内容","objects") : "",
+                     settings.input ? L("含终端输入和盲打密码","including terminal input and hidden passwords") : ""]
+          .filter { !$0.isEmpty }.joined(separator: ", ")
+        changes.append(L("录制业务数据至 \(settings.root) \(settings.mode) \(scope)",
+                         "record payloads to \(settings.root) \(settings.mode) \(scope)"))
+      } else { changes.append(L("关闭录制", "disable recording")) }
     }
     if entry.access == "loopback" {
       guard q.localLogin == nil else {
@@ -658,11 +760,11 @@ final class Service {
     let reason = L(
       "更新代理 \(entry.name) 的连接参数（\(detail)）。已有授权将撤销。",
       "Update connection settings for \(entry.name) (\(detail)). Existing grants will be revoked.")
-    return try save(entry, replacing: saved.name, epoch: epoch, reason: reason) {
+    return try save(entry, replacing: saved.name, epoch: epoch, reason: reason, captureChanged: entry.capture != saved.capture) {
       // Only compare submitted secrets to stored credentials after local authentication.
       guard let login = q.localLogin, !login.password.isEmpty else { return }
       try checkLocalLogin(entry)
-      if entry.port == saved.port, entry.access == saved.access, entry.bucketMode == saved.bucketMode,
+      if entry.capture == saved.capture, entry.port == saved.port, entry.access == saved.access, entry.bucketMode == saved.bucketMode,
         entry.interceptor == saved.interceptor, entry.interceptorSHA256 == saved.interceptorSHA256,
         let prior = saved.localLogin, prior.username == login.username,
         prior.password.utf8.elementsEqual(login.password.utf8)
@@ -779,7 +881,7 @@ final class Service {
     }
     guard let kind = q.kind, old == nil || old?.kind == kind, let fields = q.values,
       fields.allSatisfy({
-        valid($0.key, field) && !$0.value.utf8.contains(0) && $0.value.utf8.count <= 4096
+        valid($0.key, field) && !$0.value.utf8.contains(0) && $0.value.utf8.count <= (kind == "ssh" && ["jump_hosts","private_key","certificate"].contains($0.key) ? 65536 : 4096)
       })
     else { throw Failure(L("配置类型或字段无效", "Invalid configuration type or fields.")) }
     var values = (old?.values ?? [:]).merging(fields) { _, new in new }
