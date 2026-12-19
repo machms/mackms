@@ -303,9 +303,13 @@ func (r *Runtime) TLSConfig(host string) *tls.Config {
 }
 
 // UpstreamDialer shares the original handshake budget with the downstream.
-// Cancel the raw socket below TLS so blocked writes and reads end together.
 func UpstreamDialer(client net.Conn) func(context.Context, string, string) (net.Conn, error) {
-	deadline := handshakeDeadline(client)
+	return UpstreamDialerUntil(handshakeDeadline(client))
+}
+
+// UpstreamDialerUntil binds dialing and all handshake I/O to one deadline.
+// Cancellation closes the raw socket even after the deadline is cleared.
+func UpstreamDialerUntil(deadline time.Time) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		dialer := net.Dialer{Timeout: 8 * time.Second, Deadline: deadline}
 		conn, err := dialer.DialContext(ctx, network, address)

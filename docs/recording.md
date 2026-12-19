@@ -15,9 +15,13 @@ mkms ssh dev-shell uname -s
 
 使用 GUI 客户端、`sftp` 或 `ssh -L` 时，在「连接参数」设置固定的本地用户名和口令，从 GUI 启动代理后，连接 `127.0.0.1` 和配置的端口，默认 `12222`。每个 SSH 条目使用 Keychain 中独立的本地主机密钥，正常重启会保留。删除并重建条目时，请重新核对本地身份。
 
+本地密钥交换后有 2 分钟完成登录，重试不会重新计时。本地认证通过后，代理才开始连接上游，所有跳板和目标主机共用新的 15 秒握手时限。输入本地口令不占用这 15 秒。上游使用 Keyboard-Interactive 时，代理可确认无需回答的通知，但只回答一次不回显的口令提示。
+
 ### 上游信任与跳板机
 
 上游主机和每台跳板机可单独填写 `SHA256:…` 指纹。留空时，代理查验 `~/.ssh/known_hosts` 和 `/etc/ssh/ssh_known_hosts`。未知或不匹配时会断开，运行列表显示警告。首次接入请通过可信渠道核对主机密钥，再固定指纹或登记到 `known_hosts`。非默认端口的条目采用 `[hostname]:port`。
+
+如果服务器提供多种主机密钥，代理可在发送上游凭据前重新协商其他密钥类型。每次都校验原指纹或 `known_hosts`，不会自动信任新密钥。
 
 直连时留空「跳板机链」。多跳按从本机出发的顺序填写 JSON 数组，最多 4 跳，最终目标仍填在上游主机栏。所有字段均为字符串，省略 `port` 时使用 `22`。以下占位值仅演示格式。
 
@@ -41,6 +45,8 @@ mkms ssh dev-shell uname -s
 - 在「审计记录」搜索别名、事件、PID、可执行文件路径或签名身份。这里记录注入批准和拒绝、条目变动、代理授权生命周期、认证失败、主机密钥拒绝、单次操作确认和录制配置变更。调用方来自发起 XPC 请求的进程。回环认证失败按代理汇总，无法据此认定本地 TCP 客户端进程。
 - 审计目录为 `~/Library/Application Support/MacKMS/Audit`。单文件上限 2 MiB，保留当前和上一份。清空需系统认证，业务录制文件不会随之删除。
 - 在「正在运行」点终端图标查看内存调试日志。基础模式汇总高频流量，最多保留 256 条、64 KiB。关闭调试、锁屏或停止代理会清空内存日志。
+
+排查 SSH 登录断开时，先开启基础调试再重连。`ssh.local_authenticated` 只表示本地认证通过；`ssh.upstream_dial_failed`、`ssh.upstream_handshake_failed`、`ssh.host_key_rejected`、`ssh.upstream_auth_failed` 分别表示上游连接、握手、主机密钥校验和认证失败。看到 `ssh.ready` 后，再检查 `ssh.session_opened` 或 `ssh.session_open_failed`，以及 `ssh.upstream_request` 中 `pty-req` 和 `shell` 的接受结果。
 
 ## 单独启用业务录制
 

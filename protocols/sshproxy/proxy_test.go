@@ -2,33 +2,43 @@ package sshproxy
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/machms/mackms/internal/catalog"
 	"github.com/machms/mackms/internal/core"
 	"github.com/machms/mackms/internal/session"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 func fixture(t *testing.T, jump bool) (string, string) { return mockSSH(t, jump, nil) }
 func mockSSH(t *testing.T, jump bool, hits *atomic.Int32) (string, string) {
 	t.Helper()
-	_, key, _ := ed25519.GenerateKey(rand.Reader)
-	signer, _ := ssh.NewSignerFromKey(key)
 	config := &ssh.ServerConfig{PasswordCallback: func(m ssh.ConnMetadata, p []byte) (*ssh.Permissions, error) {
 		if m.User() != "up" || string(p) != "remote-only" {
 			return nil, denied
 		}
 		return nil, nil
 	}}
+	return serveSSH(t, config, jump, hits)
+}
+
+func serveSSH(t *testing.T, config *ssh.ServerConfig, jump bool, hits *atomic.Int32) (string, string) {
+	t.Helper()
+	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	signer, _ := ssh.NewSignerFromKey(key)
 	config.AddHostKey(signer)
 	l, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -83,8 +93,21 @@ func mockSSH(t *testing.T, jump bool, hits *atomic.Int32) (string, string) {
 					}
 					go func() {
 						defer ch.Close()
+						hasPTY := false
 						for q := range requests {
+							if q.Type == "pty-req" {
+								hasPTY = true
+							}
 							q.Reply(true, nil)
+							if q.Type == "shell" && hasPTY {
+								io.WriteString(ch, "shell-ready\r\n")
+								var input [4]byte
+								if _, err := io.ReadFull(ch, input[:]); err == nil && string(input[:]) == "ping" {
+									io.WriteString(ch, "pong\r\n")
+									ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+									return
+								}
+							}
 							if q.Type == "exec" {
 								if hits != nil {
 									hits.Add(1)
@@ -103,6 +126,168 @@ func mockSSH(t *testing.T, jump bool, hits *atomic.Int32) (string, string) {
 	return l.Addr().String(), ssh.FingerprintSHA256(signer.PublicKey())
 }
 
+func startSSH(t *testing.T, values map[string]string, grant core.Grant) (*core.Runtime, string, *ssh.ClientConfig) {
+	t.Helper()
+	pub, key, _ := ed25519.GenerateKey(rand.Reader)
+	r := core.New(core.Profile{Kind: "ssh", Values: values, Access: "session", SSHHostKey: key.Seed()})
+	t.Cleanup(r.Close)
+	l, err := r.ListenExtra()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = Start(r, l); err != nil {
+		t.Fatal(err)
+	}
+	if !r.Grant(grant) {
+		t.Fatal("grant")
+	}
+	user := grant.Username
+	if user == "" {
+		user = grant.ID
+	}
+	expected, _ := ssh.NewPublicKey(pub)
+	config := &ssh.ClientConfig{User: user, Auth: []ssh.AuthMethod{ssh.Password(grant.Secret)}, HostKeyCallback: ssh.FixedHostKey(expected), Timeout: 3 * time.Second}
+	return r, l.Addr().String(), config
+}
+
+func TestFixedSSHLogin(t *testing.T) {
+	for _, tc := range []string{"slow-input", "multiple-keys", "keyboard-info", "second-prompt", "wrong-local", "wrong-upstream", "wrong-pin"} {
+		t.Run(tc, func(t *testing.T) {
+			var attempts atomic.Int32
+			server := &ssh.ServerConfig{PasswordCallback: func(m ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
+				attempts.Add(1)
+				if m.User() != "upstream-user" || string(password) != "remote-only" {
+					return nil, denied
+				}
+				return nil, nil
+			}}
+			switch tc {
+			case "slow-input":
+				if testing.Short() {
+					t.Skip("waits beyond the initial handshake deadline")
+				}
+			case "multiple-keys", "wrong-pin":
+				key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+				signer, _ := ssh.NewSignerFromKey(key)
+				server.AddHostKey(signer)
+			case "keyboard-info", "second-prompt":
+				server.PasswordCallback = nil
+				server.KeyboardInteractiveCallback = func(m ssh.ConnMetadata, ask ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+					attempts.Add(1)
+					answers, err := ask("", "", []string{"Password:"}, []bool{false})
+					if err != nil || m.User() != "upstream-user" || len(answers) != 1 || answers[0] != "remote-only" {
+						return nil, denied
+					}
+					if tc == "second-prompt" {
+						_, err = ask("", "", []string{"private challenge"}, []bool{false})
+					} else {
+						_, err = ask("", "private notice", nil, nil)
+					}
+					return nil, err
+				}
+			}
+			addr, pin := serveSSH(t, server, false, nil)
+			host, port, _ := net.SplitHostPort(addr)
+			v := map[string]string{"host": host, "port": port, "username": "upstream-user", "password": "remote-only", "fingerprint": pin}
+			if tc == "wrong-upstream" {
+				v["password"] = "incorrect"
+			}
+			if tc == "wrong-pin" {
+				v["fingerprint"] = "incorrect"
+			}
+			grant := core.Grant{ID: "opaque-grant", Username: "local-user", Secret: "local-only"}
+			r, local, config := startSSH(t, v, grant)
+			if _, err := r.Debug.Command("basic", "ssh"); err != nil {
+				t.Fatal(err)
+			}
+			if tc == "slow-input" {
+				config.Auth = []ssh.AuthMethod{ssh.PasswordCallback(func() (string, error) {
+					time.Sleep(catalog.HandshakeTimeout + 100*time.Millisecond)
+					return grant.Secret, nil
+				})}
+			} else if tc == "wrong-local" {
+				config.Auth = []ssh.AuthMethod{ssh.Password("incorrect")}
+			}
+			client, err := ssh.Dial("tcp", local, config)
+			if tc == "wrong-local" {
+				if err == nil || attempts.Load() != 0 || r.AuthFailures() == 0 {
+					t.Fatal("invalid local login was not rejected before upstream authentication")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			s, err := client.NewSession()
+			if tc == "wrong-upstream" || tc == "second-prompt" || tc == "wrong-pin" {
+				event, want := "ssh.upstream_auth_failed", int32(1)
+				if tc == "wrong-pin" {
+					event, want = "ssh.host_key_rejected", 0
+				}
+				var failure *ssh.OpenChannelError
+				if !errors.As(err, &failure) || failure.Reason != ssh.ConnectionFailed || attempts.Load() != want {
+					t.Fatal("unexpected channel result or upstream authentication count")
+				}
+				log, e := r.Debug.Command("read", "ssh")
+				if e != nil || !strings.Contains(string(log), event) {
+					t.Fatal("missing failure stage", event)
+				}
+				for _, sensitive := range []string{host, grant.ID, grant.Username, grant.Secret, v["username"], v["password"], pin, "private challenge", "ssh: handshake failed"} {
+					if strings.Contains(string(log), sensitive) || strings.Contains(failure.Message, sensitive) {
+						t.Fatal("sensitive detail in handshake diagnostic")
+					}
+				}
+				return
+			}
+			if err != nil || attempts.Load() != 1 || r.HostFailures() != 0 {
+				t.Fatal("failed to establish trusted session", err)
+			}
+			if err = s.RequestPty("xterm-256color", 24, 80, nil); err != nil {
+				t.Fatal(err)
+			}
+			var output strings.Builder
+			s.Stdin, s.Stdout = strings.NewReader("ping"), &output
+			if err = s.Shell(); err != nil {
+				t.Fatal(err)
+			}
+			if err = s.Wait(); err != nil || output.String() != "shell-ready\r\npong\r\n" {
+				t.Fatal("incomplete shell exchange", err)
+			}
+			r.Revoke(grant.ID)
+			waitClosed(t, client)
+		})
+	}
+}
+
+func TestKnownHostAlternatives(t *testing.T) {
+	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	ed, _ := ssh.NewPublicKey(key.Public())
+	other, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ec, _ := ssh.NewPublicKey(other.Public())
+	mismatch := &knownhosts.KeyError{Want: []knownhosts.KnownKey{{Key: ed}}}
+	if algos := otherHostKeys(nil, ec, mismatch); len(algos) != 1 || algos[0] != ed.Type() {
+		t.Fatal("expected only the known host key format")
+	}
+	mismatch.Want = append(mismatch.Want, knownhosts.KnownKey{Key: ec})
+	for _, err := range []error{&knownhosts.KeyError{}, &knownhosts.RevokedError{}, denied, mismatch} {
+		if len(otherHostKeys(nil, ed, err)) != 0 {
+			t.Fatal("retried unknown, revoked or changed host key")
+		}
+	}
+}
+
+func waitClosed(t *testing.T, client *ssh.Client) {
+	t.Helper()
+	closed := make(chan struct{})
+	go func() { client.Wait(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("revocation left session alive")
+	}
+}
+
 func TestSSHDualTermination(t *testing.T) {
 	addr, pin := fixture(t, false)
 	host, port, _ := net.SplitHostPort(addr)
@@ -119,26 +304,12 @@ func TestSSHDualTermination(t *testing.T) {
 			if tc == "changed" {
 				v["fingerprint"] = jumpPin
 			}
-			_, key, _ := ed25519.GenerateKey(rand.Reader)
-			r := core.New(core.Profile{Kind: "ssh", Values: v, Access: "session", SSHHostKey: key.Seed()})
-			defer r.Close()
-			l, err := r.ListenExtra()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err = Start(r, l); err != nil {
-				t.Fatal(err)
-			}
-			if !r.Grant(core.Grant{ID: "grant", Secret: "session-only"}) {
-				t.Fatal("grant")
-			}
-			expected, _ := ssh.NewPublicKey(key.Public())
-			config := &ssh.ClientConfig{User: "grant", Auth: []ssh.AuthMethod{ssh.Password("session-only")}, HostKeyCallback: ssh.FixedHostKey(expected), Timeout: 3 * time.Second}
+			r, local, config := startSSH(t, v, core.Grant{ID: "grant", Secret: "session-only"})
 			if tc == "key" {
 				key, _ := ssh.NewSignerFromKey(session.SSHKey("session-only"))
 				config.Auth = []ssh.AuthMethod{ssh.PublicKeys(key)}
 			}
-			client, e := ssh.Dial("tcp", l.Addr().String(), config)
+			client, e := ssh.Dial("tcp", local, config)
 			if e != nil {
 				t.Fatal(e)
 			}
@@ -154,7 +325,7 @@ func TestSSHDualTermination(t *testing.T) {
 				t.Fatal(e)
 			}
 			if tc == "key" {
-				duplicate, e := ssh.Dial("tcp", l.Addr().String(), config)
+				duplicate, e := ssh.Dial("tcp", local, config)
 				if e == nil {
 					duplicate.Close()
 					t.Fatal("one-shot key accepted twice")
@@ -215,13 +386,7 @@ func TestSSHDualTermination(t *testing.T) {
 				t.Fatal(e)
 			}
 			r.Revoke("grant")
-			closed := make(chan struct{})
-			go func() { client.Wait(); close(closed) }()
-			select {
-			case <-closed:
-			case <-time.After(2 * time.Second):
-				t.Fatal("revocation left session alive")
-			}
+			waitClosed(t, client)
 		})
 	}
 }

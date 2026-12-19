@@ -30,7 +30,7 @@ type env struct{ Name, Value string }
 var localeName = regexp.MustCompile("^(TERM|LANG|LC_[A-Z_]+)$")
 var localeValue = regexp.MustCompile("^[a-zA-Z0-9_@.+-]{0,128}$")
 
-func (g *gateway) channel(ctx context.Context, f *core.Flow, client *ssh.Client, ch ssh.NewChannel) {
+func (g *gateway) channel(ctx context.Context, f *core.Flow, client *ssh.Client, ch ssh.NewChannel, trace core.DebugCapture) {
 	reject := func() { ch.Reject(ssh.Prohibited, "denied") }
 	switch ch.ChannelType() {
 	case "direct-tcpip":
@@ -76,10 +76,12 @@ func (g *gateway) channel(ctx context.Context, f *core.Flow, client *ssh.Client,
 		}
 		up, req, err := client.OpenChannel("session", nil)
 		if err != nil {
-			reject()
+			trace.TransportError("ssh.session_open_failed", err)
+			ch.Reject(ssh.ConnectionFailed, "upstream SSH session unavailable")
 			return
 		}
 		defer up.Close()
+		trace.Log("ssh.session_opened")
 		down, local, err := ch.Accept()
 		if err != nil {
 			return
@@ -89,7 +91,7 @@ func (g *gateway) channel(ctx context.Context, f *core.Flow, client *ssh.Client,
 		defer cancel()
 		stop := context.AfterFunc(channelCtx, func() { up.Close() })
 		defer stop()
-		s := &bridge{gateway: g, ctx: channelCtx, flow: f, down: down, up: up}
+		s := &bridge{gateway: g, ctx: channelCtx, flow: f, trace: trace, down: down, up: up}
 		s.run(watchRequests(channelCtx, cancel, local), req)
 	default:
 		reject()
@@ -126,6 +128,7 @@ type bridge struct {
 	*gateway
 	ctx             context.Context
 	flow            *core.Flow
+	trace           core.DebugCapture
 	operation       *core.Operation
 	down, up        ssh.Channel
 	cast            *core.Cast
@@ -234,6 +237,9 @@ func (s *bridge) run(local, remote <-chan *ssh.Request) {
 				return
 			}
 			accepted, e := s.up.SendRequest(q.Type, reply, q.Payload)
+			if start || q.Type == "pty-req" {
+				s.trace.Log("ssh.upstream_request", "operation", q.Type, "accepted", e == nil && accepted)
+			}
 			if e != nil {
 				return
 			}
