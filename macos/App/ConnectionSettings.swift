@@ -88,6 +88,7 @@ struct ConnectionSettings: View {
   @State private var clearing = false
   @State private var working = false
   @State private var copied = false
+  @State private var copiedCommand: String?
   @State private var problem: String?
 
   init(proxy: Summary, copy: @escaping (String) -> Void) {
@@ -134,12 +135,39 @@ struct ConnectionSettings: View {
     copied = true
   }
 
+  @ViewBuilder private var commandRow: some View {
+    let result = Result {
+      try ConnectionCommand.make(
+        kind: proxy.kind, name: proxy.name, port: draft.port, access: draft.access,
+        username: draft.login.username, database: proxy.clientDatabase)
+    }
+    switch result {
+    case .success(let command?):
+      LabeledContent(command.title) {
+        HStack {
+          Text(command.text).monospaced().textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+          Button(copiedCommand == command.text ? L("已复制", "Copied") : L("复制", "Copy")) {
+            copy(command.text)
+            copiedCommand = command.text
+          }
+        }
+      }
+    case .success(nil):
+      EmptyView()
+    case .failure(let error):
+      LabeledContent(L("连接命令", "Connection Command")) {
+        Text((error as? Failure)?.message ?? "").foregroundStyle(.orange)
+      }
+    }
+  }
+
   @ViewBuilder private var clientSettings: some View {
     let endpoint = "127.0.0.1:" + draft.port
     let http = ["http", "trino", "s3", "aliyun-oss"].contains(proxy.kind)
     TextField(L("本地端口", "Local Port"), text: $draft.port)
     LabeledContent(proxy.kind == "kafka" ? "Bootstrap Servers" : L("本地地址", "Local Address"),
                    value: (http ? "http://" : "") + endpoint).textSelection(.enabled)
+    commandRow
     if let spec, spec.accessModes.count > 1 {
       Picker(L("访问策略", "Access Policy"), selection: $draft.access) {
         ForEach(spec.accessModes, id: \.self) { mode in

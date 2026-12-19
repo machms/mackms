@@ -120,6 +120,14 @@ struct Dashboard: View {
       if !Task.isCancelled { copied = nil }
     }
   }
+  private func copy(failure message: String?) {
+    copied = message
+    clearCopy?.cancel()
+    clearCopy = Task {
+      try? await Task.sleep(nanoseconds: 4_000_000_000)
+      if !Task.isCancelled { copied = nil }
+    }
+  }
   private func clearDialogs() {
     pending = nil
     pendingServiceChange = nil
@@ -563,6 +571,24 @@ struct Dashboard: View {
     }.padding(12)
   }
 
+  @ViewBuilder private func copyConnection(_ p: RuntimeInfo) -> some View {
+    if ConnectionCommand.supports(p.kind) {
+      let saved = model.profiles.first { $0.name == p.name && $0.kind == p.kind }
+      let result = Result {
+        try ConnectionCommand.make(
+          kind: p.kind, name: p.name, port: String(p.port), access: p.access,
+          username: saved?.localUsername ?? "", database: saved?.clientDatabase)
+      }
+      Button(L("复制连接", "Copy Connection")) {
+        switch result {
+        case .success(let command?): copy(command.text)
+        case .success(nil): break
+        case .failure(let error): copy(failure: (error as? Failure)?.message)
+        }
+      }.help(L("复制 SSH 命令、JDBC URL 或 Redis URL，不含密码", "Copy an SSH command, JDBC URL or Redis URL without passwords"))
+    }
+  }
+
   @ViewBuilder private var activeList: some View {
     Group {
       let live = model.running.filter {
@@ -620,6 +646,7 @@ struct Dashboard: View {
               }
             }
             Button(L("复制地址", "Copy Address")) { copy("127.0.0.1:\(p.port)") }
+            copyConnection(p)
             Button {
               diagnostics = p
             } label: {
