@@ -1,5 +1,26 @@
 import CryptoKit
 import Foundation
+import os
+
+struct DownloadProgress: Equatable, Sendable {
+  let received: Int64
+  let total: Int64
+
+  init(received: Int64, total: Int64) {
+    self.total = max(0, total)
+    self.received = min(max(0, received), self.total)
+  }
+
+  var fraction: Double {
+    total > 0 ? Double(received) / Double(total) : 0
+  }
+
+  var percent: Int {
+    guard total > 0 else { return 0 }
+    if received >= total { return 100 }
+    return min(99, Int((Double(received) / Double(total) * 100).rounded(.down)))
+  }
+}
 
 enum UpdateFeed {
   static let base = URL(string: "https://updates.machms.dev/mackms")!
@@ -43,15 +64,28 @@ enum UpdateFeed {
     return try UpdateManifest.verify(data).accept(in: directory)
   }
 
-  static func download(_ package: UpdateRelease.Package, to directory: URL, team: String) async throws -> URL {
-    let file = try await ReleaseTransfer.file(package.url, limit: package.size)
+  static func download(
+    _ package: UpdateRelease.Package, to directory: URL, team: String,
+    onProgress: @escaping @Sendable (DownloadProgress) -> Void = { _ in },
+    onVerifying: @escaping @Sendable () async -> Void = {},
+    verifySignature: @escaping @Sendable (URL, String) throws -> Void = {
+      try UpdateInstaller.verifySignature($0, team: $1, role: "gui.dmg")
+    }
+  ) async throws -> URL {
+    let file = try await ReleaseTransfer.file(package.url, limit: package.size) { received in
+      onProgress(DownloadProgress(received: received, total: package.size))
+    }
     defer { try? FileManager.default.removeItem(at: file) }
+    try Task.checkCancellation()
+    await onVerifying()
+    try Task.checkCancellation()
     try verify(file, bytes: package.size, digest: package.sha256)
     try Task.checkCancellation()
     let image = directory.appendingPathComponent(package.name)
+    try? FileManager.default.removeItem(at: image)
     try FileManager.default.moveItem(at: file, to: image)
     do {
-      try UpdateInstaller.verifySignature(image, team: team, role: "gui.dmg")
+      try verifySignature(image, team)
       try Task.checkCancellation()
       return image
     } catch {
@@ -76,9 +110,113 @@ enum UpdateFeed {
   }
 }
 
-final class ReleaseTransfer: NSObject, URLSessionDownloadDelegate {
+final class ReleaseTransfer: NSObject, URLSessionTaskDelegate {
   private let limit: Int64
   init(limit: Int64) { self.limit = limit }
+
+  private final class DownloadSession: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private struct State {
+      var task: URLSessionDownloadTask?
+      var continuation: CheckedContinuation<(URL, URLResponse), Error>?
+      var file: URL?
+      var moveError: Error?
+      var cancelled = false
+    }
+
+    private let limit: Int64
+    private let onProgress: (@Sendable (Int64) -> Void)?
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(limit: Int64, onProgress: (@Sendable (Int64) -> Void)?) {
+      self.limit = limit
+      self.onProgress = onProgress
+    }
+
+    func start(request: URLRequest, in session: URLSession) async throws -> (URL, URLResponse) {
+      try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { continuation in
+          let task = session.downloadTask(with: request)
+          let shouldCancel = state.withLock { box -> Bool in
+            box.task = task
+            box.continuation = continuation
+            return box.cancelled
+          }
+          if shouldCancel {
+            task.cancel()
+          } else {
+            task.resume()
+          }
+        }
+      } onCancel: {
+        let task = state.withLock { box -> URLSessionDownloadTask? in
+          box.cancelled = true
+          return box.task
+        }
+        task?.cancel()
+      }
+    }
+
+    func urlSession(
+      _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+      newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+      completionHandler(nil)
+    }
+
+    func urlSession(
+      _ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
+      totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64
+    ) {
+      if totalBytesWritten > limit || totalBytesExpectedToWrite > limit {
+        downloadTask.cancel()
+        return
+      }
+      guard let response = downloadTask.response as? HTTPURLResponse,
+        response.statusCode == 200, response.url == downloadTask.originalRequest?.url
+      else { return }
+      onProgress?(max(0, totalBytesWritten))
+    }
+
+    func urlSession(
+      _ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL
+    ) {
+      let temp = FileManager.default.temporaryDirectory.appendingPathComponent("mackms-\(UUID().uuidString).dmg")
+      do {
+        try FileManager.default.moveItem(at: location, to: temp)
+        state.withLock { $0.file = temp }
+      } catch {
+        state.withLock { $0.moveError = error }
+      }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+      let (continuation, file, moveError) = state.withLock { box -> (
+        CheckedContinuation<(URL, URLResponse), Error>?, URL?, Error?
+      ) in
+        defer {
+          box.continuation = nil
+          box.task = nil
+          box.file = nil
+          box.moveError = nil
+        }
+        return (box.continuation, box.file, box.moveError)
+      }
+      guard let continuation else {
+        if let file { try? FileManager.default.removeItem(at: file) }
+        return
+      }
+      if let error {
+        if let file { try? FileManager.default.removeItem(at: file) }
+        continuation.resume(throwing: error)
+      } else if let moveError {
+        continuation.resume(throwing: moveError)
+      } else if let file, let response = task.response {
+        continuation.resume(returning: (file, response))
+      } else {
+        continuation.resume(throwing: ReleaseTransfer.unavailable)
+      }
+    }
+  }
 
   static func request(_ url: URL) -> URLRequest {
     var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
@@ -87,14 +225,14 @@ final class ReleaseTransfer: NSObject, URLSessionDownloadDelegate {
     return request
   }
 
-  private static func session(timeout: TimeInterval) -> URLSession {
+  private static func configuration(timeout: TimeInterval) -> URLSessionConfiguration {
     let config = URLSessionConfiguration.ephemeral
     config.httpCookieStorage = nil
     config.urlCredentialStorage = nil
     config.urlCache = nil
     config.timeoutIntervalForRequest = min(20, timeout)
     config.timeoutIntervalForResource = timeout
-    return URLSession(configuration: config)
+    return config
   }
 
   private static var unavailable: Failure {
@@ -102,7 +240,7 @@ final class ReleaseTransfer: NSObject, URLSessionDownloadDelegate {
   }
 
   static func manifest(_ request: URLRequest) async throws -> Data {
-    let session = session(timeout: 8)
+    let session = URLSession(configuration: configuration(timeout: 8))
     defer { session.invalidateAndCancel() }
     do {
       let limit = UpdateManifest.limit
@@ -121,12 +259,15 @@ final class ReleaseTransfer: NSObject, URLSessionDownloadDelegate {
     }
   }
 
-  static func file(_ url: URL, limit: Int64) async throws -> URL {
-    let session = session(timeout: 300)
-    defer { session.finishTasksAndInvalidate() }
+  static func file(
+    _ url: URL, limit: Int64, onProgress: (@Sendable (Int64) -> Void)? = nil
+  ) async throws -> URL {
+    let delegate = DownloadSession(limit: limit, onProgress: onProgress)
+    let session = URLSession(configuration: configuration(timeout: 300), delegate: delegate, delegateQueue: nil)
+    defer { session.invalidateAndCancel() }
     let path: URL, response: URLResponse
     do {
-      (path, response) = try await session.download(for: request(url), delegate: ReleaseTransfer(limit: limit))
+      (path, response) = try await delegate.start(request: request(url), in: session)
     } catch {
       try Task.checkCancellation()
       throw unavailable
@@ -148,15 +289,4 @@ final class ReleaseTransfer: NSObject, URLSessionDownloadDelegate {
   ) {
     completionHandler(nil)
   }
-
-  func urlSession(
-    _ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
-    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64
-  ) {
-    if totalBytesWritten > limit || totalBytesExpectedToWrite > limit { downloadTask.cancel() }
-  }
-
-  func urlSession(
-    _ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL
-  ) {}
 }
