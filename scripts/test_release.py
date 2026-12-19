@@ -10,42 +10,24 @@ import tempfile
 import unittest
 from unittest.mock import ANY, patch
 
-import bump_version
 import package_dmg
 import python_cache
 import release
 
 
 class PackageVersionTests(unittest.TestCase):
-    def test_bump_patch_updates_cli_and_xcode_without_rolling_minor(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            project = root / "macos/KMS.xcodeproj/project.pbxproj"
-            project.parent.mkdir(parents=True)
-            project.write_text("  MARKETING_VERSION = 1.4.9;\n  CURRENT_PROJECT_VERSION = 19;\n")
-            cli = root / "main.go"
-            cli.write_text('var buildVersion = "1.4.9-beta-dev"\n')
-            self.assertEqual(bump_version.bump_patch(root), ("1.4.10", 20))
-            updated = project.read_text()
-            self.assertIn("MARKETING_VERSION = 1.4.10;", updated)
-            self.assertIn("CURRENT_PROJECT_VERSION = 20;", updated)
-            self.assertIn('"1.4.10-beta-dev"', cli.read_text())
-            cli.write_text('var buildVersion = "1.5.0-beta-dev"\n')
-            with self.assertRaises(SystemExit):
-                bump_version.bump_patch(root)
-            self.assertEqual(project.read_text(), updated)
-
     def test_app_metadata_matches_cli_and_image(self):
         root = Path(__file__).resolve().parents[1]
         project = (root / "macos/KMS.xcodeproj/project.pbxproj").read_text()
-        version = bump_version.read_field(project, "MARKETING_VERSION", r"[0-9]+\.[0-9]+\.[0-9]+")
-        build = bump_version.read_field(project, "CURRENT_PROJECT_VERSION", r"[0-9]+")
+        version, = re.findall(r"\bMARKETING_VERSION = ([0-9]+\.[0-9]+\.[0-9]+);", project)
+        build, = re.findall(r"\bCURRENT_PROJECT_VERSION = ([0-9]+);", project)
         self.assertIn(f'var buildVersion = "{version}-beta-dev"', (root / "main.go").read_text())
         script = Path(__file__).with_name("build.sh").read_text()
         template = Template(script.split("<<PLIST\n", 1)[1].split("\nPLIST", 1)[0])
         suffixes = re.findall(r"^ *suffix=(.*)$", script, re.MULTILINE)
         self.assertEqual(suffixes, ["-beta-dev", "-beta"])
         self.assertIn("-X main.buildVersion=$version$suffix", script)
+        self.assertIn('"MARKETING_VERSION=$MACKMS_VERSION" "CURRENT_PROJECT_VERSION=$MACKMS_BUILD"', script)
         for suffix in suffixes:
             plist = template.substitute(base="dev.machms.TEST", version=version, build_number=build, suffix=suffix)
             info = plistlib.loads(plist.encode())
