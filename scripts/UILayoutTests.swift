@@ -9,6 +9,7 @@ import SwiftUI
     for language in [AppLanguage.chinese, .english] {
       try await AppLanguage.$current.withValue(language) {
         checkServiceMenu(language)
+        checkConnectionCommands()
         try await checkProxyDraft(language)
         try await check(language)
       }
@@ -32,6 +33,31 @@ import SwiftUI
     confirmed = true
     menu.performActionForItem(at: quit)
     precondition(quits == 1)
+  }
+
+  private static func checkConnectionCommands() {
+    func text(_ kind: String, port: String = "12222", access: String = "session", user: String = "",
+              database: String? = nil) -> String? {
+      (try? ConnectionCommand.make(kind: kind, name: "orders", port: port, access: access,
+                                   username: user, database: database))??.text
+    }
+    func rejected(_ kind: String, port: String = "12222", access: String = "session") -> Bool {
+      text(kind, port: port, access: access) == nil
+    }
+    precondition(text("ssh", user: "dev") == "ssh dev@127.0.0.1 -p 12222")
+    precondition(text("ssh", access: "loopback", user: "dev") == "ssh 127.0.0.1 -p 12222")
+    precondition(rejected("ssh") && rejected("ssh", port: "1023") && rejected("mysql", port: ""))
+    precondition(text("mysql", port: "13306", database: "orders") == "jdbc:mysql://127.0.0.1:13306/orders")
+    precondition(text("mysql", port: "13306", database: "a b/?") == "jdbc:mysql://127.0.0.1:13306/a%20b%2F%3F")
+    precondition(text("mysql", port: "13306") == "jdbc:mysql://127.0.0.1:13306")
+    precondition(text("redis", port: "16379", database: "2") == "redis://127.0.0.1:16379/2")
+    precondition(text("redis", port: "16379", database: "x") == "redis://127.0.0.1:16379")
+    precondition(text("kafka") == nil)
+    let mysql = Profile(name: "orders", kind: "mysql", values: ["database": "sales", "password": "upstream-secret"])
+    let redis = Profile(name: "cache", kind: "redis", values: ["db": "", "password": "upstream-secret"])
+    precondition(mysql.summary.clientDatabase == "sales" && redis.summary.clientDatabase == nil)
+    let encoded = (try? JSONEncoder().encode(mysql.summary)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+    precondition(!encoded.contains("upstream-secret"))
   }
 
   private static func checkProxyDraft(_ language: AppLanguage) async throws {

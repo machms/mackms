@@ -1,6 +1,8 @@
 export MACOSX_DEPLOYMENT_TARGET := 13.0
 export GOCACHE := $(CURDIR)/build/go-cache
 SIGN_IDENTITY ?= Apple Development
+# macOS 27 rejects an ad-hoc libkms-python under the hardened runtime. Set TEST_SIGN_IDENTITY="$(SIGN_IDENTITY)" there. The first launch of a newly signed helper is slow, so test warms it up.
+TEST_SIGN_IDENTITY ?= -
 # Prefer writing the Finder layout directly. Export the same choice to the
 # packager so create-dmg never requests Automation permission in this mode.
 DMG_NO_FINDER ?= $(if $(shell command -v uv 2>/dev/null),1,0)
@@ -46,7 +48,8 @@ check-generated:
 test: check-generated
 	mkdir -p build
 	python3 -B -m unittest discover -b -s scripts -p 'test_*.py'
-	bash scripts/build-python.sh build/test-python -
+	bash scripts/build-python.sh build/test-python "$(TEST_SIGN_IDENTITY)"
+	build/test-python/Helpers/kms-python </dev/null >/dev/null 2>&1 || true
 	go test -race -count=1 ./...
 	swiftc -module-cache-path build/ModuleCache -target "$$(uname -m)-apple-macos13.0" -parse-as-library -typecheck macos/Shared/*.swift macos/App/*.swift
 	swiftc -module-cache-path build/ModuleCache -parse-as-library macos/Shared/*.swift macos/Daemon/{Audit,Service,ProtocolValidation,Proxies,Vault}.swift scripts/ProtocolFixtures.swift scripts/TestVault.swift scripts/ServiceTests.swift -o build/service-tests

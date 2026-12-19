@@ -123,12 +123,19 @@ struct Profile: Codable {
   var relay: String?
   var router: Bool?
 
+  // The default database or index is the only upstream value shared with the app. It is not a credential.
+  var clientDatabase: String? {
+    let key = kind == "mysql" ? "database" : kind == "redis" ? "db" : nil
+    return key.flatMap { values[$0] }.flatMap { $0.isEmpty ? nil : $0 }
+  }
+
   var summary: Summary {
     Summary(
       name: name, kind: kind, fields: values.keys.sorted(), port: port, access: access,
       version: version, group: http?.group, detail: http?.summary,
       localUsername: localLogin?.username,
-      bucketMode: bucketMode, capture: capture, interceptor: interceptor, interceptorSHA256: interceptorSHA256)
+      bucketMode: bucketMode, capture: capture, interceptor: interceptor, interceptorSHA256: interceptorSHA256,
+      clientDatabase: clientDatabase)
   }
 }
 
@@ -147,6 +154,7 @@ struct Summary: Codable, Identifiable {
   var capture: CaptureSettings?
   var interceptor: String?
   var interceptorSHA256: String?
+  var clientDatabase: String?
 }
 
 enum DebugCommand: String, Codable {
