@@ -1,5 +1,7 @@
 import CryptoKit
+import Darwin
 import Foundation
+import os
 import ServiceManagement
 
 private final class TestAgent: AgentRegistration {
@@ -230,6 +232,171 @@ private final class TestAgent: AgentRegistration {
     precondition(has(app, "new") && has(staged, "old"))
   }
 
+  private static func serveOnce(
+    status: String = "200 OK", chunks: [Data], delayMicros: useconds_t = 15_000
+  ) throws -> (URL, Task<Void, Never>) {
+    let listener = socket(AF_INET, SOCK_STREAM, 0)
+    precondition(listener >= 0)
+    var one: Int32 = 1
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    address.sin_port = 0
+    let bound = withUnsafePointer(to: &address) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+      }
+    }
+    precondition(bound == 0 && listen(listener, 4) == 0)
+    var assigned = sockaddr_in()
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let named = withUnsafeMutablePointer(to: &assigned) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        getsockname(listener, $0, &length)
+      }
+    }
+    precondition(named == 0)
+    let port = UInt16(bigEndian: assigned.sin_port)
+    let done = Task.detached {
+      defer { close(listener) }
+      let client = accept(listener, nil, nil)
+      guard client >= 0 else { return }
+      defer { close(client) }
+      var buffer = [UInt8](repeating: 0, count: 4096)
+      _ = recv(client, &buffer, buffer.count, 0)
+      let total = chunks.reduce(0) { $0 + $1.count }
+      let header = "HTTP/1.1 \(status)\r\nContent-Length: \(total)\r\nConnection: close\r\n\r\n"
+      func sendAll(_ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+          guard let base = raw.baseAddress else { return true }
+          var offset = 0
+          while offset < raw.count {
+            let written = Darwin.send(client, base.advanced(by: offset), raw.count - offset, 0)
+            if written <= 0 { return false }
+            offset += written
+          }
+          return true
+        }
+      }
+      guard sendAll(Data(header.utf8)) else { return }
+      for chunk in chunks {
+        guard sendAll(chunk) else { return }
+        if delayMicros > 0 { usleep(delayMicros) }
+      }
+    }
+    return (URL(string: "http://127.0.0.1:\(port)/MacKMS-0.1.10-beta-arm64.dmg")!, done)
+  }
+
+  private static func checkDownloadProgress(_ root: URL) async throws {
+    let empty = DownloadProgress(received: 0, total: 100)
+    precondition(empty.received == 0 && empty.fraction == 0 && empty.percent == 0)
+    let negative = DownloadProgress(received: -10, total: 100)
+    precondition(negative.received == 0 && negative.percent == 0)
+    let tiny = DownloadProgress(received: 1, total: 1000)
+    precondition(tiny.fraction > 0 && tiny.percent == 0)
+    let almost = DownloadProgress(received: 999, total: 1000)
+    precondition(almost.percent == 99)
+    let complete = DownloadProgress(received: 1000, total: 1000)
+    precondition(complete.fraction == 1 && complete.percent == 100)
+    let clamped = DownloadProgress(received: 1500, total: 1000)
+    precondition(clamped.received == 1000 && clamped.fraction == 1 && clamped.percent == 100)
+    let zeroTotal = DownloadProgress(received: 10, total: 0)
+    precondition(zeroTotal.received == 0 && zeroTotal.total == 0 && zeroTotal.fraction == 0 && zeroTotal.percent == 0)
+
+    let chunks = [
+      Data(repeating: 0x41, count: 32_768),
+      Data(repeating: 0x42, count: 32_768),
+      Data(repeating: 0x43, count: 32_768),
+    ]
+    let payload = chunks.reduce(into: Data()) { $0.append($1) }
+    let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+
+    // 1. Successful chunked download reports byte progress, enters verification, then verifies signature.
+    let (okURL, okDone) = try serveOnce(chunks: chunks)
+    let okDir = root.appendingPathComponent("download-ok")
+    try FileManager.default.createDirectory(at: okDir, withIntermediateDirectories: true)
+    let events = OSAllocatedUnfairLock(initialState: [String]())
+    let receivedBytes = OSAllocatedUnfairLock(initialState: [Int64]())
+    let okPackage = UpdateRelease.Package(url: okURL, size: Int64(payload.count), sha256: digest)
+    let image = try await UpdateFeed.download(
+      okPackage, to: okDir, team: "TEST123456",
+      onProgress: { progress in
+        precondition(progress.total == Int64(payload.count))
+        receivedBytes.withLock { $0.append(progress.received) }
+        events.withLock { $0.append("progress") }
+      },
+      onVerifying: {
+        events.withLock { $0.append("verifying") }
+      },
+      verifySignature: { file, team in
+        precondition(file.lastPathComponent == okPackage.name && team == "TEST123456")
+        events.withLock { $0.append("signature") }
+      })
+    await okDone.value
+    let recordedEvents = events.withLock { $0 }
+    let recordedBytes = receivedBytes.withLock { $0 }
+    precondition(!recordedBytes.isEmpty && recordedBytes.last == Int64(payload.count))
+    precondition(zip(recordedBytes, recordedBytes.dropFirst()).allSatisfy { $0 <= $1 })
+    let verifyIndex = recordedEvents.firstIndex(of: "verifying")
+    let signatureIndex = recordedEvents.firstIndex(of: "signature")
+    let lastProgressIndex = recordedEvents.lastIndex(of: "progress")
+    precondition(verifyIndex != nil && signatureIndex != nil && lastProgressIndex != nil)
+    precondition(lastProgressIndex! < verifyIndex! && verifyIndex! < signatureIndex!)
+    let savedPayload = try Data(contentsOf: image)
+    precondition(savedPayload == payload)
+
+    // 2. Checksum failure occurs after entering verifying stage and removes the temporary file.
+    let (badHashURL, badHashDone) = try serveOnce(chunks: chunks, delayMicros: 0)
+    let badHashDir = root.appendingPathComponent("download-bad-hash")
+    try FileManager.default.createDirectory(at: badHashDir, withIntermediateDirectories: true)
+    let badHashEvents = OSAllocatedUnfairLock(initialState: [String]())
+    let badHashPackage = UpdateRelease.Package(
+      url: badHashURL, size: Int64(payload.count), sha256: String(repeating: "0", count: 64))
+    do {
+      _ = try await UpdateFeed.download(
+        badHashPackage, to: badHashDir, team: "TEST123456",
+        onVerifying: { badHashEvents.withLock { $0.append("verifying") } },
+        verifySignature: { _, _ in badHashEvents.withLock { $0.append("signature") } })
+      preconditionFailure("accepted mismatched digest")
+    } catch is Failure {}
+    await badHashDone.value
+    precondition(badHashEvents.withLock { $0 } == ["verifying"])
+    precondition(!FileManager.default.fileExists(atPath: badHashDir.appendingPathComponent(badHashPackage.name).path))
+
+    // 3. Signature failure cleans up the downloaded DMG.
+    let (badSigURL, badSigDone) = try serveOnce(chunks: chunks, delayMicros: 0)
+    let badSigDir = root.appendingPathComponent("download-bad-sig")
+    try FileManager.default.createDirectory(at: badSigDir, withIntermediateDirectories: true)
+    let badSigPackage = UpdateRelease.Package(url: badSigURL, size: Int64(payload.count), sha256: digest)
+    do {
+      _ = try await UpdateFeed.download(
+        badSigPackage, to: badSigDir, team: "TEST123456",
+        verifySignature: { _, _ in throw Failure("bad signature") })
+      preconditionFailure("accepted invalid signature")
+    } catch is Failure {}
+    await badSigDone.value
+    precondition(!FileManager.default.fileExists(atPath: badSigDir.appendingPathComponent(badSigPackage.name).path))
+
+    // 4. Non-200 HTTP response never reports download progress or enters verification.
+    let (notFoundURL, notFoundDone) = try serveOnce(status: "404 Not Found", chunks: [Data("missing".utf8)], delayMicros: 0)
+    let notFoundDir = root.appendingPathComponent("download-404")
+    try FileManager.default.createDirectory(at: notFoundDir, withIntermediateDirectories: true)
+    let notFoundEvents = OSAllocatedUnfairLock(initialState: [String]())
+    let notFoundPackage = UpdateRelease.Package(url: notFoundURL, size: 7, sha256: digest)
+    do {
+      _ = try await UpdateFeed.download(
+        notFoundPackage, to: notFoundDir, team: "TEST123456",
+        onProgress: { _ in notFoundEvents.withLock { $0.append("progress") } },
+        onVerifying: { notFoundEvents.withLock { $0.append("verifying") } },
+        verifySignature: { _, _ in notFoundEvents.withLock { $0.append("signature") } })
+      preconditionFailure("accepted 404 download")
+    } catch is Failure {}
+    await notFoundDone.value
+    precondition(notFoundEvents.withLock { $0 }.isEmpty)
+  }
+
   private static func checkService() async throws {
     let suite = "dev.machms.tests." + UUID().uuidString
     let defaults = UserDefaults(suiteName: suite)!
@@ -275,7 +442,8 @@ private final class TestAgent: AgentRegistration {
     checkRequests()
     try checkManifests(root)
     try await checkFiles(root)
+    try await checkDownloadProgress(root)
     try await checkService()
-    print("Signed updates, request privacy, rollback protection, version checks, package validation, atomic swap, rollback and service handoff OK")
+    print("Signed updates, request privacy, rollback protection, version checks, download progress, package validation, atomic swap, rollback and service handoff OK")
   }
 }

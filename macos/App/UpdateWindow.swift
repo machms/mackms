@@ -1,4 +1,5 @@
 import AppKit
+import os
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -11,28 +12,51 @@ import UniformTypeIdentifiers
 // A single, non-restorable window. Only explicit user actions start a check.
 @MainActor final class UpdateWindow: NSObject, ObservableObject, NSWindowDelegate {
   enum Operation { case check, download, install }
+  enum DownloadStage: Equatable {
+    case downloading(DownloadProgress)
+    case verifying
+  }
+  typealias Downloader = (
+    UpdateRelease.Package, URL, String,
+    @escaping @Sendable (DownloadProgress) -> Void,
+    @escaping @Sendable () async -> Void
+  ) async throws -> URL
+
+  private struct PendingProgress {
+    var latest: DownloadProgress?
+    var scheduled = false
+  }
+
   private static var current: UpdateWindow?
   static var isInstalling: Bool { current?.operation == .install }
   private var window: NSWindow?
   private var task: Task<Void, Never>?
+  private var sequence = 0
   private let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   private let manager: Manager
   private let check: () async throws -> UpdateRelease
+  private let download: Downloader
   let installed: String
   let local: ReleaseVersion?
   @Published private(set) var operation: Operation?
+  @Published private(set) var downloadStage: DownloadStage?
   @Published private(set) var release: UpdateRelease?
   @Published private(set) var image: URL?
   @Published private(set) var errorMessage: String?
 
   init(
     manager: Manager, installed: String = MacKMSVersion.current,
-    check: @escaping () async throws -> UpdateRelease = { try await UpdateFeed.check(.manual) }
+    check: @escaping () async throws -> UpdateRelease = { try await UpdateFeed.check(.manual) },
+    download: @escaping Downloader = { package, directory, team, onProgress, onVerifying in
+      try await UpdateFeed.download(
+        package, to: directory, team: team, onProgress: onProgress, onVerifying: onVerifying)
+    }
   ) {
     self.manager = manager
     self.installed = installed
     self.local = ReleaseVersion(installed, local: true)
     self.check = check
+    self.download = download
   }
 
   static func open(manager: Manager) {
@@ -59,20 +83,60 @@ import UniformTypeIdentifiers
   func windowShouldClose(_ sender: NSWindow) -> Bool { operation != .install }
 
   func windowWillClose(_ notification: Notification) {
+    sequence += 1
     task?.cancel()
+    task = nil
+    operation = nil
+    downloadStage = nil
+    image = nil
     try? FileManager.default.removeItem(at: directory)
     window = nil
     Self.current = nil
   }
 
+  func cancel() {
+    guard let current = operation, current != .install else { return }
+    sequence += 1
+    task?.cancel()
+    task = nil
+    operation = nil
+    downloadStage = nil
+    errorMessage = nil
+    try? FileManager.default.removeItem(at: directory)
+  }
+
+  private func applyDownloadProgress(_ progress: DownloadProgress, for id: Int) {
+    guard sequence == id, operation == .download, case .downloading(let current) = downloadStage else { return }
+    let updated = DownloadProgress(received: max(current.received, progress.received), total: progress.total)
+    if updated != current { downloadStage = .downloading(updated) }
+  }
+
+  private func beginVerification(for id: Int) {
+    guard sequence == id, operation == .download else { return }
+    downloadStage = .verifying
+  }
+
   func start(_ next: Operation) {
     guard operation == nil else { return }
+    sequence += 1
+    let id = sequence
     operation = next
     errorMessage = nil
+    downloadStage = nil
+    if next == .check || next == .download {
+      image = nil
+      try? FileManager.default.removeItem(at: directory)
+    }
+    if next == .download, let package = release?.package {
+      downloadStage = .downloading(DownloadProgress(received: 0, total: package.size))
+    }
     task = Task {
       defer {
-        operation = nil
-        task = nil
+        if sequence == id {
+          operation = nil
+          downloadStage = nil
+          task = nil
+        }
       }
       do {
         try Task.checkCancellation()
@@ -80,12 +144,48 @@ import UniformTypeIdentifiers
         switch next {
         case .check:
           release = nil
-          release = try await check()
+          let latest = try await check()
+          guard sequence == id, !Task.isCancelled else { return }
+          release = latest
         case .download:
           guard let release, release.version > local, release.supports(), let package = release.package else { return }
+          downloadStage = .downloading(DownloadProgress(received: 0, total: package.size))
           try FileManager.default.createDirectory(
             at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-          image = try await UpdateFeed.download(package, to: directory, team: manager.team)
+          let pending = OSAllocatedUnfairLock(initialState: PendingProgress())
+          let downloaded = try await download(
+            package, directory, manager.team,
+            { progress in
+              let shouldSchedule = pending.withLock { state -> Bool in
+                if let existing = state.latest {
+                  state.latest = DownloadProgress(
+                    received: max(existing.received, progress.received), total: progress.total)
+                } else {
+                  state.latest = progress
+                }
+                guard !state.scheduled else { return false }
+                state.scheduled = true
+                return true
+              }
+              guard shouldSchedule else { return }
+              Task { @MainActor in
+                let latest = pending.withLock { state -> DownloadProgress? in
+                  state.scheduled = false
+                  defer { state.latest = nil }
+                  return state.latest
+                }
+                guard let latest else { return }
+                self.applyDownloadProgress(latest, for: id)
+              }
+            },
+            {
+              await self.beginVerification(for: id)
+            })
+          guard sequence == id, !Task.isCancelled else {
+            try? FileManager.default.removeItem(at: downloaded)
+            return
+          }
+          image = downloaded
         case .install:
           guard let release, let image, release.version > local else { return }
           try await UpdateInstaller.install(image: image, release: release, manager: manager)
@@ -94,8 +194,11 @@ import UniformTypeIdentifiers
           NSApp.terminate(nil)
         }
       } catch {
-        if Task.isCancelled { return }
-        if next == .install {
+        guard sequence == id, !Task.isCancelled else { return }
+        if next == .download {
+          image = nil
+          try? FileManager.default.removeItem(at: directory)
+        } else if next == .install {
           // A pause, changed manifest or invalid image invalidates the saved selection.
           image = nil
           release = nil
@@ -132,6 +235,14 @@ struct UpdateView: View {
   @State private var confirming = false
   private var canInstall: Bool { UpdateInstaller.canInstall(at: Bundle.main.bundleURL) }
 
+  private static func byteSummary(_ progress: DownloadProgress) -> String {
+    let formatter = ByteCountFormatter()
+    formatter.countStyle = .file
+    formatter.allowsNonnumericFormatting = false
+    return formatter.string(fromByteCount: progress.received)
+      + " / " + formatter.string(fromByteCount: progress.total)
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
       HStack(spacing: 14) {
@@ -145,12 +256,45 @@ struct UpdateView: View {
       Divider()
       VStack(alignment: .leading, spacing: 8) {
         if let operation = update.operation {
-          HStack(spacing: 10) {
-            ProgressView().controlSize(.small)
-            switch operation {
-            case .check: Text(L("正在检查更新…", "Checking for updates…"))
-            case .download: Text(L("正在下载并验证安装包…", "Downloading and verifying the installer…"))
-            case .install: Text(L("正在验证并安装更新，请勿退出…", "Verifying and installing. Keep MacKMS open…"))
+          switch operation {
+          case .check:
+            HStack(spacing: 10) {
+              ProgressView().controlSize(.small)
+              Text(L("正在检查更新…", "Checking for updates…"))
+            }
+          case .download:
+            switch update.downloadStage {
+            case .downloading(let progress):
+              VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline) {
+                  Text(L("正在下载安装包…", "Downloading installer…"))
+                  Spacer()
+                  Text("\(progress.percent)%")
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                }
+                ProgressView(value: progress.fraction, total: 1)
+                  .progressViewStyle(.linear)
+                Text(Self.byteSummary(progress))
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
+                  .monospacedDigit()
+              }
+            case .verifying:
+              HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text(L("正在验证安装包…", "Verifying installer…"))
+              }
+            case nil:
+              HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text(L("正在下载安装包…", "Downloading installer…"))
+              }
+            }
+          case .install:
+            HStack(spacing: 10) {
+              ProgressView().controlSize(.small)
+              Text(L("正在验证并安装更新，请勿退出…", "Verifying and installing. Keep MacKMS open…"))
             }
           }
         } else if let release = update.release, let local = update.local {
@@ -211,6 +355,8 @@ struct UpdateView: View {
             Button(L("重新检查", "Check Again")) { update.start(.check) }
             Button(L("完成", "Done")) { update.close() }.keyboardShortcut(.defaultAction)
           }
+        } else if update.operation == .download {
+          Button(L("取消", "Cancel")) { update.cancel() }.keyboardShortcut(.cancelAction)
         } else if update.operation != .install {
           Button(L("取消", "Cancel")) { update.close() }.keyboardShortcut(.cancelAction)
         }

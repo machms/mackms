@@ -10,7 +10,7 @@ import SwiftUI
       try await AppLanguage.$current.withValue(language) {
         checkServiceMenu(language)
         try await checkProxyDraft(language)
-        try check(language)
+        try await check(language)
       }
     }
     await checkProfileRefresh()
@@ -304,7 +304,7 @@ import SwiftUI
     precondition(workspace[beforeLock] == beforeLock && workspace.conflict(for: version) == nil)
   }
 
-  private static func check(_ language: AppLanguage) throws {
+  private static func check(_ language: AppLanguage) async throws {
     try checkMCP()
     try checkWorkspace()
     let profiles = [
@@ -430,24 +430,106 @@ import SwiftUI
           url: UpdateFeed.base.appendingPathComponent("releases/v0.1.10-beta/MacKMS-0.1.10-beta-arm64.dmg"),
           size: 30_000_000, sha256: String(repeating: "a", count: 64)))
     }
+    func waitUntil(_ condition: () -> Bool) async {
+      for _ in 0..<1000 where !condition() { await Task.yield() }
+      precondition(condition())
+    }
     let update = UpdateWindow(manager: manager, installed: "0.1.9-beta-dev") { exampleUpdate() }
     update.start(.check)
+    await waitUntil { update.operation == nil }
     try render(UpdateView(update: update), "update-available", 488, 310, false)
     precondition(update.release?.version.label == "0.1.10-beta" && update.operation == nil)
     let current = UpdateWindow(manager: manager, installed: "0.1.10-beta") { update.release! }
     current.start(.check)
+    await waitUntil { current.operation == nil }
     try render(UpdateView(update: current), "update-current", 488, 310, true)
     precondition(current.release?.version == current.local && current.operation == nil)
     let unsupported = UpdateWindow(manager: manager, installed: "0.1.9-beta") { exampleUpdate(minimum: "99.0") }
     unsupported.start(.check)
+    await waitUntil { unsupported.operation == nil }
     try render(UpdateView(update: unsupported), "update-unsupported", 488, 310, false)
     precondition(unsupported.release?.supports() == false && unsupported.operation == nil)
     let paused = UpdateWindow(manager: manager, installed: "0.1.9-beta") {
       throw Failure(L("更新已暂停，请稍后重试。", "Updates are paused. Try again later."))
     }
     paused.start(.check)
+    await waitUntil { paused.operation == nil }
     try render(UpdateView(update: paused), "update-paused", 488, 310, true)
     precondition(paused.release == nil && paused.errorMessage != nil && paused.operation == nil)
+    // Exercise download progress, cancel/reset, verifying stage, failure cleanup and final verified UI.
+    var attempt = 0
+    var staleProgress: (@Sendable (DownloadProgress) -> Void)?
+    var resumeDownload: CheckedContinuation<Void, Never>?
+    var resumeVerify: CheckedContinuation<Void, Never>?
+    let flow = UpdateWindow(
+      manager: manager, installed: "0.1.9-beta-dev", check: { exampleUpdate() },
+      download: { package, directory, _, onProgress, onVerifying in
+        attempt += 1
+        let currentAttempt = attempt
+        staleProgress = onProgress
+        if currentAttempt == 1 {
+          onProgress(DownloadProgress(received: 13_500_000, total: package.size))
+          await withCheckedContinuation { resumeDownload = $0 }
+          try Task.checkCancellation()
+          preconditionFailure("expected cancelled first attempt")
+        }
+        onProgress(DownloadProgress(received: package.size, total: package.size))
+        await onVerifying()
+        if currentAttempt == 2 {
+          await withCheckedContinuation { resumeVerify = $0 }
+          throw Failure(L("下载的 DMG 未通过 SHA-256 校验。", "DMG checksum verification failed."))
+        }
+        let verified = directory.appendingPathComponent(package.name)
+        try Data("verified".utf8).write(to: verified)
+        return verified
+      })
+    flow.start(.check)
+    await waitUntil { flow.operation == nil }
+    precondition(flow.release?.version.label == "0.1.10-beta")
+    flow.start(.download)
+    precondition(
+      flow.operation == .download
+        && flow.downloadStage == .downloading(DownloadProgress(received: 0, total: 30_000_000))
+        && flow.image == nil)
+    await waitUntil {
+      flow.downloadStage == .downloading(DownloadProgress(received: 13_500_000, total: 30_000_000))
+        && resumeDownload != nil
+    }
+    try render(UpdateView(update: flow), "update-downloading", 488, 310, false)
+    let cancelledProgress = staleProgress
+    flow.cancel()
+    resumeDownload?.resume()
+    resumeDownload = nil
+    precondition(flow.operation == nil && flow.downloadStage == nil && flow.image == nil && flow.errorMessage == nil)
+    cancelledProgress?(DownloadProgress(received: 24_000_000, total: 30_000_000))
+    for _ in 0..<20 { await Task.yield() }
+    precondition(flow.downloadStage == nil)
+    // Second attempt: verify progress resets to 0, switches to verifying, ignores late progress, and cleans up on error.
+    flow.start(.download)
+    precondition(
+      flow.operation == .download
+        && flow.downloadStage == .downloading(DownloadProgress(received: 0, total: 30_000_000))
+        && flow.image == nil)
+    await waitUntil { flow.downloadStage == .verifying && resumeVerify != nil }
+    staleProgress?(DownloadProgress(received: 15_000_000, total: 30_000_000))
+    for _ in 0..<20 { await Task.yield() }
+    precondition(flow.downloadStage == .verifying && flow.image == nil)
+    try render(UpdateView(update: flow), "update-verifying", 488, 310, true)
+    resumeVerify?.resume()
+    resumeVerify = nil
+    await waitUntil { flow.operation == nil }
+    precondition(flow.downloadStage == nil && flow.image == nil && flow.errorMessage != nil)
+    try render(UpdateView(update: flow), "update-verify-failed", 488, 310, false)
+    // Third attempt: re-downloading clears previous error and only exposes install options after verification succeeds.
+    flow.start(.download)
+    precondition(
+      flow.operation == .download && flow.errorMessage == nil
+        && flow.downloadStage == .downloading(DownloadProgress(received: 0, total: 30_000_000)))
+    await waitUntil { flow.operation == nil }
+    precondition(flow.downloadStage == nil && flow.image != nil && flow.errorMessage == nil)
+    try render(UpdateView(update: flow), "update-verified", 488, 310, false)
+    flow.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+    precondition(flow.image == nil && flow.downloadStage == nil)
     // The HTTP editor polls for status. Isolate it from dashboard fixtures.
     let httpModel = Manager(serviceStatus: { .enabled }, expectedBuild: nil, request: { _, _ in
       Reply(profiles: profiles, locked: false, environments: [env])
