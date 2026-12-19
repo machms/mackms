@@ -18,6 +18,14 @@ if [[ "${1:-}" == --release ]]; then
 else
     go run ./tools/protocolgen
 fi
+# The internal build environment supplies the product version. Without it the project defaults apply.
+if [[ -n "${MACKMS_VERSION:-}${MACKMS_BUILD:-}" ]]; then
+    if ! [[ "${MACKMS_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "${MACKMS_BUILD:-}" =~ ^[0-9]+$ ]]; then
+        echo 'MACKMS_VERSION 应为 x.y.z，MACKMS_BUILD 应为整数，且需同时提供' >&2
+        exit 1
+    fi
+    set -- "$@" "MARKETING_VERSION=$MACKMS_VERSION" "CURRENT_PROJECT_VERSION=$MACKMS_BUILD"
+fi
 identity="${SIGN_IDENTITY:-Apple Development}"
 team="${DEVELOPMENT_TEAM:-}"
 if [[ -z "$team" ]]; then
