@@ -97,14 +97,15 @@ mkms run -p orders-dev -- /bin/sh -c \
 
 以后换令牌时，点「全部密钥 → 编辑 → 替换」，录入新值并保存。Profile 只记录映射，下次启动程序就会使用新值。要清理练习数据，先删除示例 Profile，再删除自己创建的测试条目。
 
-## MySQL 和 Redis 的 TLS 设置
+<a id="mysql-和-redis-的-tls-设置"></a>
+## 上游传输与 TLS 设置
 
-在「代理配置」中新增或编辑 MySQL、Redis 代理。两段连接分别设置，保存后重新启动代理。
+在「代理配置」中新增或编辑 MySQL、Redis、Kafka、Trino 或 S3 代理时，可按代理设置上游传输与证书校验。阿里云 OSS 固定使用 HTTPS。保存后重新启动代理即可生效。
 
-- **本地 TLS** 位于「基本信息」，默认只接受明文。选择「允许 TLS 和明文」后，MySQL 客户端可用 `SSLRequest`，Redis 客户端可用 `rediss://`。同一回环端口仍接受明文。代理每次启动生成临时自签证书，请确认客户端的证书信任要求。CLI 对应 `local_tls=enabled`。
-- **上游传输** 位于「上游信息」，新旧配置都默认使用 TLS 并校验证书。CLI 的 `upstream_transport` 留空或填 `tls` 即可。更改上游传输、证书域名或指纹时，需要重新填写已配置字段。握手失败不会自动降级。
+- **本地 TLS**（仅 MySQL 和 Redis）位于「基本信息」，默认只接受明文。选择「允许 TLS 和明文」后，MySQL 客户端可用 `SSLRequest`，Redis 客户端可用 `rediss://`。同一回环端口仍接受明文。代理每次启动生成临时自签证书，请确认客户端的证书信任要求。CLI 对应 `local_tls=enabled`。
+- **上游传输**（MySQL、Redis、Kafka、Trino、S3）位于「上游信息」，新旧配置都默认使用 TLS 并校验证书。CLI 的 `upstream_transport` 留空或填 `tls` 即可。编辑已有代理时只需修改变更项，未改动的字段和凭据留空会自动保留；可选字段可通过「清空」（保存前可「撤销」）清除，切换到明文等模式时会自动清理不兼容的旧字段。S3 的 `endpoint` 可填 `http://`、`https://` 或裸 `host:port`，实际传输协议由 `upstream_transport` 决定。TLS 握手失败不会自动降级为明文。
 
-在「正在运行」打开调试日志并重连。`reason="tls_certificate"` 表示上游证书校验失败，可根据 `cause` 排查。
+在「正在运行」打开调试日志并重连。`reason="tls_certificate"` 表示上游证书校验失败，可根据 `cause` 排查；Trino 的本地错误码 `42003` 也会返回证书或 TLS 记录异常分类。
 
 | 日志 | 处理方法 |
 | --- | --- |
@@ -115,7 +116,7 @@ mkms run -p orders-dev -- /bin/sh -c \
 
 **固定证书指纹**时，请管理员在服务器上对实际使用的服务器证书执行 `openssl x509 -in server-cert.pem -noout -sha256 -fingerprint`。核对后将等号右侧的 64 位十六进制值填入「上游证书 SHA-256 指纹」`tls_cert_sha256`，可保留字节间的冒号。不要填写 CA 指纹或私钥。此时代理只信任该服务器证书，仍校验有效期和用途。域名留空时以指纹确认身份，填写后还会验证域名。证书轮换后需重新核对并更新指纹。
 
-**上游未启用 TLS** 时，先核对端口。Redis 的 `upstream.tls_failed` 仅表示 TLS 握手失败，`reason="tls_record"` 表示收到了无效的 TLS 记录。确认是明文端口且位于可信网络或加密隧道内，才选择「明文」或在 CLI 填 `plaintext`，并留空证书域名和指纹。明文上游会暴露查询、结果以及 [Redis AUTH 口令](https://redis.io/docs/latest/operate/oss_and_stack/management/security/#authentication)。启用本地 TLS 只保护客户端到本机代理这一段。
+**上游未启用 TLS** 时，先核对端口。`upstream.tls_failed` 仅表示 TLS 握手失败，`reason="tls_record"` 表示收到了无效的 TLS 记录（Trino 错误码 `42003` 也会提示检查 `upstream_transport` 和端口）。确认是明文端口且位于可信网络或加密隧道内，才选择「明文」或在 CLI 填 `plaintext`，此时不再需要证书域名和指纹（切换时会自动清理旧值）。明文上游会暴露查询、结果以及凭据（例如 [Redis AUTH 口令](https://redis.io/docs/latest/operate/oss_and_stack/management/security/#authentication)）。启用本地 TLS（仅 MySQL 和 Redis）只保护客户端到本机代理这一段。
 
 ## 通过本机代理连接 Redis
 

@@ -114,9 +114,9 @@ mkms run -p orders-dev -- python ./xx.py
 
 展开侧栏的「代理配置」可按协议查看配置。点击协议可直接新增该类型的代理，点击配置名可定位到右侧对应行。列表较长时可上下滚动。名称左侧的绿点表示代理正在运行，停止后绿点消失。
 
-代理监听 `127.0.0.1`，默认使用 `session`。以下示例使用命令行管理代理。新增时可省略 `--port`，使用该协议的[默认本地端口](docs/protocols.md)。表单中的 `port` 是远端端口，新建时回车可采用提示的默认值。数据库、Redis、Kafka 和对象存储上游默认使用 TLS 并校验证书。SSH 校验主机密钥。可选字段留空后回车。
+代理监听 `127.0.0.1`，默认使用 `session`。以下示例使用命令行管理代理。新增时可省略 `--port`，使用该协议的[默认本地端口](docs/protocols.md)。表单中的 `port` 是远端端口，新建时回车可采用提示的默认值。数据库、Trino、Redis、Kafka 和对象存储上游默认使用 TLS 并校验证书。SSH 校验主机密钥。可选字段留空后回车。
 
-MySQL 和 Redis 可分别设置[本地 TLS 和上游传输](docs/user-guide.md#mysql-和-redis-的-tls-设置)。只有上游端口明确不支持 TLS 且网络可信时才选择 `plaintext`。明文连接可能泄露数据和凭据。TLS 握手失败时代理不会自动改用明文。
+MySQL、Redis、Kafka、Trino 和 S3 可配置[上游传输与 TLS 设置](docs/user-guide.md#上游传输与-tls-设置)（本地 TLS 仅适用于 MySQL 和 Redis；阿里云 OSS 固定使用 HTTPS）。只有上游端口明确不支持 TLS 且网络可信时才选择 `plaintext`。明文连接可能泄露数据和凭据。TLS 握手失败时代理不会自动改用明文。
 
 ```sh
 mkms proxy add dev-db     --type mysql      --port 13306
@@ -135,10 +135,10 @@ mkms proxy info dev-db
 | --- | --- | --- |
 | `mysql` | 主机、端口、用户名、密码、可选默认库（客户端未指定库时使用） | `host`、`port`、`username`、`password` |
 | `ssh` | 主机、端口、用户名、私钥或密码，可选主机指纹、跳板链和转发白名单 | `host`、`port`、`username`、`password` |
-| `trino` | Coordinator 主机、端口、用户名、密码或 JWT，可选默认 Catalog 和 Schema | `host`、`port`、`username`、`password`、`session_token` |
-| `redis` | 主机、端口、可选 ACL 用户、密码、可选 DB | `host`、`port`、`username`、`password` |
-| `aliyun-oss` / `s3` | Endpoint、区域、桶、AK/SK，可选临时令牌和 RFC3339 到期时间 | `endpoint`、`bucket`、`access_key_id`、`secret_access_key`、`session_token` |
-| `kafka` | 逗号分隔的全部 broker 地址、SASL 机制、用户名、密码 | `bootstrap_servers`、`username`、`password` |
+| `trino` | Coordinator 主机、端口、用户名、密码或 JWT（或无密码 `NONE`），可选默认 Catalog、Schema 及上游传输/TLS 设置 | `host`、`port`、`username`、`password`、`session_token` |
+| `redis` | 主机、端口、可选 ACL 用户、密码、可选 DB 及上游/本地 TLS 设置 | `host`、`port`、`username`、`password` |
+| `aliyun-oss` / `s3` | Endpoint、区域、桶、AK/SK，可选临时令牌和 RFC3339 到期时间（S3 可选上游传输/TLS 设置；OSS 固定 HTTPS） | `endpoint`、`bucket`、`access_key_id`、`secret_access_key`、`session_token` |
+| `kafka` | 逗号分隔的全部 broker 地址、SASL 机制（或无认证 `NONE`）、用户名与密码（SASL 时必填）及上游传输/TLS 设置 | `bootstrap_servers`、`username`、`password` |
 | `http` | 每个输入 Host 的固定输出地址、规则、变量引用与可选脚本 | `base_url`、`session_token`、共享端口的 `app_id` |
 
 在「代理配置 → 新增代理 → HTTP / HTTPS」管理 HTTP 应用。独立端口默认 `18081`。每个输入 Host 只转发到一个带 `https://` 或 `http://` 的地址。只有 Path 可使用正则，未匹配时保留路径和查询串，跳过脚本与替换。明文 HTTP 只适用于无需保密的数据。详见[接入、模拟与验证](docs/http-usage.md)。
@@ -204,7 +204,7 @@ mkms proxy update dev-cache --access session
 
 - `start` 可接多个别名。`restart` 仅允许一个正在运行的免密代理，并会断开现有连接。默认 30 分钟。可用 `--ttl` 指定 1 秒至 8 小时，或用 `--until-shutdown` 持续运行，例如 `mkms proxy start dev-cache --access loopback --until-shutdown`。两项不能同时使用。
 - `mkms session list` 只列出会话 ID 和代理别名。使用 `mkms session revoke <ID>` 撤销。`mkms proxy stop --all` 关闭所有代理。
-- `mkms proxy update dev-db` 重新输入完整的上游配置。带 `--port`、`--access` 或 `--bucket-mode` 时只更新指定的本地设置。`mkms proxy remove dev-db` 删除条目。更新或删除会关闭相关代理。
+- `mkms proxy update dev-db` 支持局部更新：无额外参数时逐项提示，直接回车保留已配置项；使用 `--fields f1,f2` 仅更新指定上游字段（可选字段回车可清空）；带 `--port`、`--access` 或 `--bucket-mode` 时只更新指定的本地设置。切换模式（如改为 `plaintext`、Kafka `NONE`、Trino `NONE` 或切换 SSH 密码/私钥）会自动清理不兼容的旧字段。`mkms proxy remove dev-db` 删除条目。更新或删除会关闭相关代理。
 
 ### 熄屏、锁定与持续运行
 
@@ -245,11 +245,11 @@ mkms proxy update dev-cache --access session
 | --- | --- |
 | [SSH](docs/recording.md) | 支持交互终端、exec、SFTP 和跳板链。本地转发需逐个允许目标，拒绝反向转发、Agent 转发和 X11。 |
 | MySQL | TCP，可选 `local_tls=enabled` 兼容 SSLRequest，支持本地 `mysql_native_password` 的驱动。免密使用 `kms` 和空密码。支持常用查询、事务和预处理协议，拒绝换用户、复制指令及 `LOCAL INFILE`。未覆盖所有 JDBC 和连接池组合。 |
-| [Trino](docs/trino.md) | 本地 HTTP，默认 `127.0.0.1:18082`，固定账号或临时会话。上游 HTTPS，支持密码或 JWT。使用 Direct 协议提交 SQL、分页、心跳和取消。分页地址绑定当前授权，暂不支持 Spooling。 |
+| [Trino](docs/trino.md) | 本地 HTTP，默认 `127.0.0.1:18082`，固定账号或临时会话。上游默认 HTTPS（支持证书域名、指纹固定或显式明文 HTTP），支持密码、JWT 或无密码（`NONE`，仅发送 `X-Trino-User`）。使用 Direct 协议提交 SQL、分页、心跳和取消。分页地址按当前配置协议严格校验并绑定授权，暂不支持 Spooling。 |
 | Redis | RESP2/3，首条 `AUTH` 或 `HELLO … AUTH`。免密可直接发命令。支持单节点和单一稳定入口，不支持原生 Cluster、Sentinel、重新认证或 `RESET`。 |
-| 阿里云 OSS | 录入地域域名，例如 `oss-cn-hangzhou.aliyuncs.com`，区域填 `cn-hangzhou`。上游使用真实桶域名与 OSS V4。 |
-| S3 兼容服务 | 上游需支持 HTTPS、path-style 和 SigV4，可使用自定义端口。未逐家验证云厂商兼容性。 |
-| Kafka | 配置须包含实际广播的每个 `host:port`，最多 32 个。第一个是本地 bootstrap，其余映射到动态回环端口。会话用 `SASL_PLAINTEXT` 和 `SCRAM-SHA-256`，免密用 `PLAINTEXT`。上游采用 `SASL_SSL` 和 `PLAIN` 或 `SCRAM-SHA-256/512`。只开放部分生产、消费组和元数据协议版本，暂不支持事务与管理操作。 |
+| 阿里云 OSS | 录入地域域名，例如 `oss-cn-hangzhou.aliyuncs.com`，区域填 `cn-hangzhou`。上游固定使用 HTTPS、真实桶域名与 OSS V4。 |
+| S3 兼容服务 | 上游需支持 path-style 和 SigV4，可使用自定义端口。`endpoint` 支持 `http://`、`https://` 或裸 `host:port`，实际传输协议由 `upstream_transport` 决定（默认 TLS 并校验证书，支持证书域名、指纹固定或显式明文）。未逐家验证云厂商兼容性。 |
+| Kafka | 配置须包含实际广播的每个 `host:port`，最多 32 个。第一个是本地 bootstrap，其余映射到动态回环端口。本地会话用 `SASL_PLAINTEXT` 和 `SCRAM-SHA-256`，免密用 `PLAINTEXT`。上游支持 `SASL_SSL`、`SASL_PLAINTEXT`、`SSL` 和 `PLAINTEXT`（默认 TLS 并校验证书，机制支持 `PLAIN`、`SCRAM-SHA-256`、`SCRAM-SHA-512` 或 `NONE`）。只开放部分生产、消费组和元数据协议版本，暂不支持事务与管理操作。 |
 
 ### S3 和阿里云 OSS 的客户端桶名
 
