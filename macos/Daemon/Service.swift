@@ -934,6 +934,29 @@ final class Service {
         L("此代理不支持所选访问策略。", "This proxy does not support the selected access policy."))
     }
     if spec.supportsBucketMode, fields["token"] == "" { values["expires"] = nil }
+    if old != nil {
+      func dropStale(_ keys: [String]) {
+        for key in keys where (fields[key] ?? "").isEmpty { values[key] = nil }
+      }
+      if spec.supportsUpstreamTransport, values["upstream_transport"] == "plaintext" {
+        dropStale(["tls_server_name", "tls_cert_sha256"])
+      }
+      if kind == "kafka", values["mechanism"] == "NONE" {
+        dropStale(["username", "password"])
+      }
+      if kind == "trino", values["auth"] == "NONE" {
+        dropStale(["password"])
+      }
+      if kind == "ssh" {
+        let suppliedKey = !(fields["private_key"] ?? "").isEmpty
+        let suppliedPass = !(fields["password"] ?? "").isEmpty
+        if suppliedKey && !suppliedPass {
+          dropStale(["password"])
+        } else if suppliedPass && !suppliedKey {
+          dropStale(["private_key", "passphrase", "certificate"])
+        }
+      }
+    }
     try spec.validate(values, previous: old, changes: fields)
     var bucketMode: BucketMode?
     if spec.supportsBucketMode {

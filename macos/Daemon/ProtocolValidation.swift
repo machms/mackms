@@ -22,6 +22,35 @@ extension ProtocolSpec {
       throw Failure(
         L("明文上游不能设置 TLS 证书域名或指纹。", "Plaintext upstreams cannot use a TLS server name or certificate fingerprint."))
     }
+    if id == "kafka" {
+      if values["mechanism"] == "NONE" {
+        guard (values["username"] ?? "").isEmpty && (values["password"] ?? "").isEmpty else {
+          throw Failure(
+            L(
+              "无 SASL 认证时不能填写用户名或密码。",
+              "Leave username and password empty when SASL mechanism is NONE."))
+        }
+      } else {
+        if (values["username"] ?? "").isEmpty {
+          throw Failure(L("缺少上游字段 用户名", "Missing upstream field “Username”."))
+        }
+        if (values["password"] ?? "").isEmpty {
+          throw Failure(L("缺少上游字段 密码", "Missing upstream field “Password”."))
+        }
+      }
+    }
+    if id == "trino" {
+      if values["auth"] == "NONE" {
+        guard (values["password"] ?? "").isEmpty else {
+          throw Failure(
+            L(
+              "无密码认证时不能填写密码或 JWT。",
+              "Leave password empty when authentication is NONE."))
+        }
+      } else if (values["password"] ?? "").isEmpty {
+        throw Failure(L("缺少上游字段 密码或 JWT", "Missing upstream field “Password or JWT”."))
+      }
+    }
     if id == "ssh" {
       func checkIdentity(_ entry: [String: String]) throws {
         let key = !(entry["private_key"] ?? "").isEmpty
@@ -57,15 +86,6 @@ extension ProtocolSpec {
           }
           try checkIdentity(hop)
         }
-      }
-    }
-    // Never let a partial update move retained credentials to a new destination.
-    if let old = previous,
-      fields.contains(where: { $0.target && (old.values[$0.key] ?? "") != (values[$0.key] ?? "") })
-    {
-      guard old.values.keys.allSatisfy({ changes[$0] != nil }) else {
-        throw Failure(
-          L("更改上游时需要重新录入完整配置", "Re-enter the full configuration when changing the upstream."))
       }
     }
   }
