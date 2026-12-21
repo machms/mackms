@@ -545,8 +545,9 @@ func edit(domain, op string, args []string, send client, read func(string) (stri
 				return err
 			}
 		} else {
-			for key, value := range q.Values {
-				if value == "" {
+			for _, key := range fields {
+				value, ok := q.Values[key]
+				if !ok || value == "" {
 					continue
 				}
 				if err := spec.ValidateField(key, value); err != nil {

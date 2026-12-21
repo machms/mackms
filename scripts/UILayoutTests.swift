@@ -201,6 +201,18 @@ import SwiftUI
     draft.localTLSEnabled = true
     let redisHostAndTLS = try draft.request(name: name, profiles: [redisPlainSaved])
     precondition(redisHostAndTLS.values == ["host": "new.example.test", "local_tls": "enabled"])
+    let redisTLSSaved = Profile(
+      name: name, kind: "redis",
+      values: ["host": "old.example.test", "port": "6379", "password": "pw",
+               "tls_server_name": "old.example.test", "tls_cert_sha256": fingerprint],
+      port: 16379, access: "session").summary
+    draft = ProxyDraft(EditItem(original: redisTLSSaved, kind: "redis"))
+    draft.setInput("tls_server_name", to: "   ")
+    draft.setInput("tls_cert_sha256", to: "   ")
+    try checkIssue(language == .chinese ? "没有变化" : "No changes", profiles: [redisTLSSaved])
+    draft.setInput("host", to: "new.example.test")
+    let redisKeepTLS = try draft.request(name: name, profiles: [redisTLSSaved])
+    precondition(redisKeepTLS.values == ["host": "new.example.test"])
     // Kafka mechanism switching & legacy summary fallback.
     let kafkaPlain = Profile(
       name: name, kind: "kafka",
@@ -229,10 +241,20 @@ import SwiftUI
     precondition(kafkaToPlain.values == ["mechanism": "PLAIN", "username": "u", "password": "p"])
     var legacyKafkaNoPw = kafkaNone
     legacyKafkaNoPw.upstreamAuth = nil
-    precondition(ProxyDraft(EditItem(original: legacyKafkaNoPw, kind: "kafka")).currentMechanism == "NONE")
+    draft = ProxyDraft(EditItem(original: legacyKafkaNoPw, kind: "kafka"))
+    precondition(draft.originalMechanism == "NONE" && draft.currentMechanism == "NONE")
+    draft.currentMechanism = "PLAIN"
+    draft.currentMechanism = "NONE"
+    precondition(draft.entries.isEmpty)
+    try checkIssue(language == .chinese ? "没有变化" : "No changes", profiles: [legacyKafkaNoPw])
     var legacyKafkaWithPw = kafkaPlain
     legacyKafkaWithPw.upstreamAuth = nil
-    precondition(ProxyDraft(EditItem(original: legacyKafkaWithPw, kind: "kafka")).currentMechanism == "")
+    draft = ProxyDraft(EditItem(original: legacyKafkaWithPw, kind: "kafka"))
+    precondition(draft.originalMechanism == "" && draft.currentMechanism == "")
+    draft.currentMechanism = "NONE"
+    draft.currentMechanism = ""
+    precondition(draft.entries.isEmpty)
+    try checkIssue(language == .chinese ? "没有变化" : "No changes", profiles: [legacyKafkaWithPw])
     // Trino auth switching & plaintext default port 8080.
     let trinoPw = Profile(
       name: name, kind: "trino",
@@ -245,6 +267,26 @@ import SwiftUI
     precondition(draft.trinoNoAuth && draft.hiddenField("password"))
     let trinoToNone = try draft.request(name: name, profiles: [trinoPw])
     precondition(trinoToNone.values == ["auth": "NONE", "password": ""])
+    let trinoNone = Profile(
+      name: name, kind: "trino",
+      values: ["host": "t.example.test", "port": "8080", "username": "u", "auth": "NONE"],
+      port: 18082, access: "session").summary
+    var legacyTrinoNoPw = trinoNone
+    legacyTrinoNoPw.upstreamAuth = nil
+    draft = ProxyDraft(EditItem(original: legacyTrinoNoPw, kind: "trino"))
+    precondition(draft.originalTrinoAuth == "NONE" && draft.currentTrinoAuth == "NONE")
+    draft.currentTrinoAuth = "PASSWORD"
+    draft.currentTrinoAuth = "NONE"
+    precondition(draft.entries.isEmpty)
+    try checkIssue(language == .chinese ? "没有变化" : "No changes", profiles: [legacyTrinoNoPw])
+    var legacyTrinoWithPw = trinoPw
+    legacyTrinoWithPw.upstreamAuth = nil
+    draft = ProxyDraft(EditItem(original: legacyTrinoWithPw, kind: "trino"))
+    precondition(draft.originalTrinoAuth == "" && draft.currentTrinoAuth == "")
+    draft.currentTrinoAuth = "NONE"
+    draft.currentTrinoAuth = ""
+    precondition(draft.entries.isEmpty)
+    try checkIssue(language == .chinese ? "没有变化" : "No changes", profiles: [legacyTrinoWithPw])
     draft = ProxyDraft(EditItem(original: nil, kind: "trino"))
     let trinoPort = proxySpecs["trino"]!.fields.first { $0.key == "port" }!
     precondition(draft.preset(for: trinoPort) == "8443")

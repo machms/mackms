@@ -206,18 +206,23 @@ struct ProxyDraft {
     }
   }
 
+  var originalMechanism: String {
+    guard let old = item.original else { return "" }
+    if let auth = old.upstreamAuth { return auth }
+    return old.fields.contains("password") ? "" : "NONE"
+  }
+
+  var originalTrinoAuth: String {
+    guard let old = item.original else { return "" }
+    if let auth = old.upstreamAuth { return auth }
+    return old.fields.contains("password") ? "" : "NONE"
+  }
+
   var currentMechanism: String {
-    get {
-      if let value = entries["mechanism"] { return value }
-      if let old = item.original {
-        if let auth = old.upstreamAuth { return auth }
-        return old.fields.contains("password") ? "" : "NONE"
-      }
-      return ""
-    }
+    get { entries["mechanism"] ?? originalMechanism }
     set {
-      if let old = item.original, let auth = old.upstreamAuth, newValue == auth {
-        entries["mechanism"] = nil
+      if item.original != nil && newValue == originalMechanism {
+        entries.removeValue(forKey: "mechanism")
       } else {
         entries["mechanism"] = newValue
       }
@@ -225,17 +230,10 @@ struct ProxyDraft {
   }
 
   var currentTrinoAuth: String {
-    get {
-      if let value = entries["auth"] { return value }
-      if let old = item.original {
-        if let auth = old.upstreamAuth { return auth }
-        return old.fields.contains("password") ? "" : "NONE"
-      }
-      return ""
-    }
+    get { entries["auth"] ?? originalTrinoAuth }
     set {
-      if let old = item.original, let auth = old.upstreamAuth, newValue == auth {
-        entries["auth"] = nil
+      if item.original != nil && newValue == originalTrinoAuth {
+        entries.removeValue(forKey: "auth")
       } else {
         entries["auth"] = newValue
       }
@@ -346,6 +344,9 @@ struct ProxyDraft {
       var typed = entries[field.key] ?? ""
       if field.key == "tls_server_name" || field.key == "tls_cert_sha256" {
         typed = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        if typed.isEmpty && item.original?.fields.contains(field.key) == true {
+          continue
+        }
       }
       let value = item.original == nil && typed.isEmpty ? preset(for: field) : typed
       if value.isEmpty {
@@ -356,6 +357,11 @@ struct ProxyDraft {
         try field.validate(value)
       }
       changed[field.key] = value
+    }
+    if let old = item.original, changed.isEmpty, old.access == access, old.port == Int(port),
+      !spec.supportsBucketMode || (old.bucketMode ?? .alias) == bucketMode
+    {
+      throw Failure(L("配置没有变化。", "No changes to save."))
     }
     return Request(
       action: "save", name: name, kind: item.kind, version: item.original?.version, values: changed,
@@ -466,7 +472,11 @@ struct Editor: View {
       }
     } else if kind == "kafka" && key == "mechanism" {
       Picker(label, selection: $proxy.currentMechanism) {
-        Text(L("请选择", "Select")).tag("")
+        Text(
+          configured && proxy.originalMechanism.isEmpty
+            ? L("已配置，保持不变", "Configured — keep")
+            : L("请选择", "Select")
+        ).tag("")
         ForEach(field.options, id: \.self) { Text($0).tag($0) }
       }
       if proxy.kafkaNoAuth,
@@ -482,7 +492,11 @@ struct Editor: View {
       }
     } else if kind == "trino" && key == "auth" {
       Picker(label, selection: $proxy.currentTrinoAuth) {
-        Text(L("请选择", "Select")).tag("")
+        Text(
+          configured && proxy.originalTrinoAuth.isEmpty
+            ? L("已配置，保持不变", "Configured — keep")
+            : L("请选择", "Select")
+        ).tag("")
         ForEach(field.options, id: \.self) { Text($0).tag($0) }
       }
       if proxy.trinoNoAuth, item.original?.fields.contains("password") == true {
@@ -562,6 +576,7 @@ struct Editor: View {
   private func clearValues() {
     proxy.entries.removeAll()
     proxy.cleared.removeAll()
+    proxy.touchedTransport = false
     secret = SecretDraft(nil)
     newSecret = NewSecretDraft()
   }
@@ -602,6 +617,7 @@ struct Editor: View {
           Button(L("更换协议", "Change Protocol")) {
             proxy.entries.removeAll()
             proxy.cleared.removeAll()
+            proxy.touchedTransport = false
             back()
           }.disabled(saving)
         }
