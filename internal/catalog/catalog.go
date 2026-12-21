@@ -47,6 +47,22 @@ func (d Definition) Field(key string) (Field, bool) {
 	return Field{}, false
 }
 
+// ValidateField checks a single field key and value without requiring companion fields.
+func (d Definition) ValidateField(key, value string) error {
+	f, ok := d.Field(key)
+	limit := 4096
+	if key == "jump_hosts" || key == "private_key" || key == "certificate" {
+		limit = 65536
+	}
+	if !ok || len(value) > limit || strings.ContainsRune(value, 0) {
+		return errors.New(locale.Text("代理字段无效", "Invalid proxy field"))
+	}
+	if value != "" && !f.valid(value) {
+		return errors.New(locale.Text("请检查上游字段 ", "Check the upstream field ") + f.DisplayLabel())
+	}
+	return nil
+}
+
 // Validate is also applied in the worker before binding any local port. No
 // errors here may contain values provided in the profile.
 func (d Definition) Validate(values map[string]string) error {
