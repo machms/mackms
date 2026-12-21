@@ -4,13 +4,17 @@ let protocolList: [ProtocolSpec] = [
   ProtocolSpec(
     id: "redis", nameText: ("Redis", "Redis"), category: "cache", icon: "memorychip",
     defaultPort: 16379, envPrefix: "REDIS", accessModes: ["session", "loopback"],
-    hintText: ("使用 TLS 连接缓存。主机名应与证书一致。", "Connect to Redis over TLS. The host name must match the certificate."),
+    hintText: ("默认校验上游 TLS 证书。本地可选 TLS，开启后同一端口也接受明文客户端。", "Upstream TLS verification is on by default. Optional local TLS also accepts plaintext on the same port."),
     fields: [
       InputField(key: "host", labelText: ("上游主机", "Upstream Host"), type: .string, required: true, target: true),
       InputField(key: "port", labelText: ("上游端口", "Upstream Port"), type: .port, required: true, target: true, preset: "6379"),
       InputField(key: "username", labelText: ("ACL 用户名", "ACL Username"), type: .string, required: false, target: true),
       InputField(key: "password", labelText: ("密码", "Password"), type: .password, required: true, sensitive: true),
       InputField(key: "db", labelText: ("数据库编号", "Database Index"), type: .integer, required: false),
+      InputField(key: "upstream_transport", labelText: ("上游传输（默认 TLS）", "Upstream Transport (default TLS)"), type: .select, required: false, target: true, options: ["tls", "plaintext"]),
+      InputField(key: "tls_server_name", labelText: ("上游证书域名", "Upstream TLS Server Name"), type: .string, required: false, target: true, pattern: "[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*"),
+      InputField(key: "tls_cert_sha256", labelText: ("上游证书 SHA-256 指纹", "Upstream Certificate SHA-256 Fingerprint"), type: .string, required: false, target: true, pattern: "[0-9a-fA-F]{64}|[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){31}"),
+      InputField(key: "local_tls", labelText: ("本地 TLS（临时证书）", "Local TLS (temporary certificate)"), type: .select, required: false, options: ["enabled", "disabled"]),
     ],
     local: [
       ("host", .loopback_host),
@@ -21,7 +25,7 @@ let protocolList: [ProtocolSpec] = [
   ProtocolSpec(
     id: "mysql", nameText: ("MySQL", "MySQL"), category: "database", icon: "cylinder",
     defaultPort: 13306, envPrefix: "DB", accessModes: ["session", "loopback"],
-    hintText: ("上游使用 TLS。host 填证书对应的主机名，port 填远程端口。", "Use the host name on the TLS certificate and the remote port."),
+    hintText: ("默认校验上游 TLS 证书。本地可选 TLS，由客户端通过 SSLRequest 协商。", "Upstream TLS verification is on by default. Clients can request optional local TLS using SSLRequest."),
     fields: [
       InputField(key: "host", labelText: ("上游主机", "Upstream Host"), type: .string, required: true, target: true),
       InputField(key: "port", labelText: ("上游端口", "Upstream Port"), type: .port, required: true, target: true, preset: "3306"),
@@ -29,6 +33,9 @@ let protocolList: [ProtocolSpec] = [
       InputField(key: "password", labelText: ("密码", "Password"), type: .password, required: true, sensitive: true),
       InputField(key: "database", labelText: ("默认数据库", "Default Database"), type: .string, required: false),
       InputField(key: "local_tls", labelText: ("本地 TLS（临时证书）", "Local TLS (temporary certificate)"), type: .select, required: false, options: ["enabled", "disabled"]),
+      InputField(key: "upstream_transport", labelText: ("上游传输（默认 TLS）", "Upstream Transport (default TLS)"), type: .select, required: false, target: true, options: ["tls", "plaintext"]),
+      InputField(key: "tls_server_name", labelText: ("上游证书域名", "Upstream TLS Server Name"), type: .string, required: false, target: true, pattern: "[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*"),
+      InputField(key: "tls_cert_sha256", labelText: ("上游证书 SHA-256 指纹", "Upstream Certificate SHA-256 Fingerprint"), type: .string, required: false, target: true, pattern: "[0-9a-fA-F]{64}|[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){31}"),
     ],
     local: [
       ("host", .loopback_host),

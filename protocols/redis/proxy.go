@@ -3,6 +3,7 @@ package redis
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -116,12 +117,43 @@ func firstCommand(args []string) (cmd []string, user, pass string, hasAuth, ok b
 }
 
 func Start(w *core.Runtime, l net.Listener) error {
-	core.ServeTCP(l, func(c net.Conn) { handle(w, c) })
+	localTLS, err := w.LoopbackTLS()
+	if err != nil {
+		return err
+	}
+	core.ServeTCP(l, func(c net.Conn) { handle(w, c, localTLS) })
 	return nil
 }
 
-func handle(w *core.Runtime, c net.Conn) {
+// Peek may buffer part or all of the ClientHello. TLS must read those bytes
+// before it reads the underlying connection.
+type bufferedConn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (c bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
+
+func handle(w *core.Runtime, c net.Conn, localTLS *tls.Config) {
+	// Keep c as the revocable session identity even when the wire uses TLS.
+	stream := c
 	reader := bufio.NewReader(c)
+	if localTLS != nil {
+		first, err := reader.Peek(1)
+		if err != nil {
+			return
+		}
+		if first[0] == 0x16 { // TLS handshake record. RESP arrays begin with '*'.
+			conn := tls.Server(bufferedConn{c, reader}, localTLS)
+			if err := conn.HandshakeContext(w.Sessions.Context(c)); err != nil {
+				w.Trace(c).TransportError("redis.local_tls_failed", err)
+				return
+			}
+			stream = conn
+			reader = bufio.NewReader(conn)
+			w.Trace(c).Log("redis.local_tls_connected")
+		}
+	}
 	first, err := readCommand(reader)
 	if err != nil {
 		return
@@ -130,20 +162,35 @@ func handle(w *core.Runtime, c net.Conn) {
 	if !ok || !w.Sessions.Authorize(c, user, pass) {
 		w.AuthFailed(c)
 		w.Trace(c).Log("redis.local_auth_failed")
-		io.WriteString(c, "-NOAUTH local session required\r\n")
+		io.WriteString(stream, "-NOAUTH local session required\r\n")
 		return
 	}
 	v := w.Config.Values
-	remote, err := w.DialTLS(c, net.JoinHostPort(v["host"], v["port"]))
+	addr := net.JoinHostPort(v["host"], v["port"])
+	var remote net.Conn
+	if w.PlaintextUpstream() {
+		remote, err = core.UpstreamDialer(c)(w.Sessions.Context(c), "tcp", addr)
+		if err != nil {
+			w.Trace(c).TransportError("upstream.dial_failed", err)
+		} else {
+			w.Trace(c).Log("upstream.plaintext_connected")
+		}
+	} else {
+		remote, err = w.DialTLS(c, addr)
+	}
 	if err != nil {
-		io.WriteString(c, "-ERR upstream unavailable\r\n")
+		message := core.TLSFailureMessage(err)
+		if message == "" {
+			message = "upstream unavailable (check upstream transport and port)"
+		}
+		io.WriteString(stream, "-ERR "+message+"\r\n")
 		return
 	}
 	defer remote.Close()
-	forwardRedis(w, c, reader, remote, args)
+	forwardRedis(w, c, stream, reader, remote, args)
 }
 
-func forwardRedis(w *core.Runtime, c net.Conn, reader *bufio.Reader, up net.Conn, args []string) {
+func forwardRedis(w *core.Runtime, c net.Conn, downstream io.Writer, reader *bufio.Reader, up net.Conn, args []string) {
 	v := w.Config.Values
 	commands := [][]string{{"AUTH", v["password"]}}
 	if v["username"] != "" {
@@ -160,7 +207,7 @@ func forwardRedis(w *core.Runtime, c net.Conn, reader *bufio.Reader, up net.Conn
 		}
 		if reply, err := line(upstream); err != nil || reply != "+OK" {
 			w.Trace(c).Log("redis.upstream_setup_failed")
-			io.WriteString(c, "-ERR upstream authentication or selection failed\r\n")
+			io.WriteString(downstream, "-ERR upstream authentication or selection failed\r\n")
 			return
 		}
 	}
@@ -168,7 +215,7 @@ func forwardRedis(w *core.Runtime, c net.Conn, reader *bufio.Reader, up net.Conn
 	c.SetDeadline(time.Time{})
 	w.Trace(c).Log("redis.ready")
 	if args == nil {
-		if _, err := io.WriteString(c, "+OK\r\n"); err != nil {
+		if _, err := io.WriteString(downstream, "+OK\r\n"); err != nil {
 			return
 		}
 	}
@@ -181,7 +228,7 @@ func forwardRedis(w *core.Runtime, c net.Conn, reader *bufio.Reader, up net.Conn
 	if flow.Enabled() {
 		state = &database{current: db}
 	}
-	go func() { relayFrames(c, upstream, flow, state); c.Close() }()
+	go func() { relayFrames(downstream, upstream, flow, state); c.Close() }()
 	for {
 		if args != nil {
 			switch strings.ToUpper(args[0]) {

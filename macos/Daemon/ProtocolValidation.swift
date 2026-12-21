@@ -16,6 +16,12 @@ extension ProtocolSpec {
         try field.validate(value)
       }
     }
+    if values["upstream_transport"] == "plaintext",
+      !(values["tls_server_name"] ?? "").isEmpty || !(values["tls_cert_sha256"] ?? "").isEmpty
+    {
+      throw Failure(
+        L("明文上游不能设置 TLS 证书域名或指纹。", "Plaintext upstreams cannot use a TLS server name or certificate fingerprint."))
+    }
     if id == "ssh" {
       func checkIdentity(_ entry: [String: String]) throws {
         let key = !(entry["private_key"] ?? "").isEmpty

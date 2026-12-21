@@ -468,6 +468,11 @@ final class Service {
           "保存 \(name)（\(kind)），用于\(purpose)。已有授权将撤销。",
           "Save \(name) (\(kind)) for \(purpose). Existing grants will be revoked.")
       }
+      if entry.plaintextUpstream {
+        reason += L(
+          "上游将使用明文连接，凭据和数据可能泄露。",
+          " The upstream connection will be unencrypted. Credentials and data could be exposed.")
+      }
       if entry.bucketMode == .original {
         reason += L("本地客户端将使用真实桶名。", " Local clients will use the actual bucket name.")
       } else if entry.bucketMode == .alias {

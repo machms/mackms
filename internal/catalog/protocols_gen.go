@@ -20,6 +20,10 @@ var Protocols = map[string]Definition{
 			{Key: "username", Label: "ACL 用户名", LabelEN: "ACL Username", Type: "string", Required: false},
 			{Key: "password", Label: "密码", LabelEN: "Password", Type: "password", Required: true},
 			{Key: "db", Label: "数据库编号", LabelEN: "Database Index", Type: "integer", Required: false},
+			{Key: "upstream_transport", Label: "上游传输（默认 TLS）", LabelEN: "Upstream Transport (default TLS)", Type: "select", Required: false, Options: []string{"tls", "plaintext"}},
+			{Key: "tls_server_name", Label: "上游证书域名", LabelEN: "Upstream TLS Server Name", Type: "string", Required: false, Pattern: "[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*"},
+			{Key: "tls_cert_sha256", Label: "上游证书 SHA-256 指纹", LabelEN: "Upstream Certificate SHA-256 Fingerprint", Type: "string", Required: false, Pattern: "[0-9a-fA-F]{64}|[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){31}"},
+			{Key: "local_tls", Label: "本地 TLS（临时证书）", LabelEN: "Local TLS (temporary certificate)", Type: "select", Required: false, Options: []string{"enabled", "disabled"}},
 		},
 	},
 	"mysql": {
@@ -33,6 +37,9 @@ var Protocols = map[string]Definition{
 			{Key: "password", Label: "密码", LabelEN: "Password", Type: "password", Required: true},
 			{Key: "database", Label: "默认数据库", LabelEN: "Default Database", Type: "string", Required: false},
 			{Key: "local_tls", Label: "本地 TLS（临时证书）", LabelEN: "Local TLS (temporary certificate)", Type: "select", Required: false, Options: []string{"enabled", "disabled"}},
+			{Key: "upstream_transport", Label: "上游传输（默认 TLS）", LabelEN: "Upstream Transport (default TLS)", Type: "select", Required: false, Options: []string{"tls", "plaintext"}},
+			{Key: "tls_server_name", Label: "上游证书域名", LabelEN: "Upstream TLS Server Name", Type: "string", Required: false, Pattern: "[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*"},
+			{Key: "tls_cert_sha256", Label: "上游证书 SHA-256 指纹", LabelEN: "Upstream Certificate SHA-256 Fingerprint", Type: "string", Required: false, Pattern: "[0-9a-fA-F]{64}|[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){31}"},
 		},
 	},
 	"ssh": {

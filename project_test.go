@@ -423,7 +423,8 @@ func TestCLIProtocolInput(t *testing.T) {
 	if err := edit("proxy", "add", []string{"cache", "--type", "redis"}, send, read); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(prompts, []string{"host", "port", "username", "password", "db"}) ||
+	if !slices.Equal(prompts, []string{"host", "port", "username", "password", "db", "upstream_transport", "tls_server_name", "tls_cert_sha256", "local_tls"}) ||
+		saved.Values["upstream_transport"] != "" || saved.Values["local_tls"] != "" ||
 		saved.Kind != "redis" || saved.Values["port"] != "6379" || saved.Port != 16379 || saved.Access != "session" {
 		t.Fatal("CLI did not use generated field order and defaults")
 	}

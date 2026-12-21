@@ -107,6 +107,26 @@ import SwiftUI
     // Discard the failed draft, switch protocols, then reuse the same alias.
     draft = ProxyDraft(EditItem(original: nil, kind: "redis"))
     precondition(draft.entries.isEmpty)
+    for kind in ["redis", "mysql"] {
+      draft = ProxyDraft(EditItem(original: nil, kind: kind))
+      draft.entries = [
+        "host": "db.example.test", "username": "sample", "password": "fixture",
+        "tls_server_name": "db.example.test", "tls_cert_sha256": String(repeating: "ab", count: 32),
+        "local_tls": "enabled",
+      ]
+      precondition(!draft.plaintextUpstream && !draft.hiddenTLSField("tls_server_name"))
+      draft.plaintextUpstream = true
+      let clear = try draft.request(name: name, profiles: [])
+      precondition(clear.values?["tls_server_name"] == "" && clear.values?["tls_cert_sha256"] == "")
+      precondition(clear.values?["upstream_transport"] == "plaintext" && clear.values?["local_tls"] == "enabled")
+      let saved = Profile(name: name, kind: kind, values: clear.values!.filter { !$0.value.isEmpty },
+                          port: clear.port, access: "session").summary
+      draft = ProxyDraft(EditItem(original: saved, kind: kind))
+      precondition(draft.plaintextUpstream && draft.hiddenTLSField("tls_cert_sha256"))
+      draft.plaintextUpstream = false
+      let secured = try draft.request(name: name, profiles: [])
+      precondition(secured.values?["upstream_transport"] == "tls")
+    }
     draft = ProxyDraft(EditItem(original: nil, kind: "trino"))
     precondition(draft.entries == ["auth": "PASSWORD"])
     try checkIssue(host)
@@ -680,6 +700,10 @@ import SwiftUI
       HTTPTrialView(trial: HTTPTrial(domain: host, route: route, mode: "pre")), "trial", 665, 640,
       true)
     try render(Editor(EditItem(original: nil, kind: "redis")), "redis", 520, 590, false)
+    try render(Editor(EditItem(original: nil, kind: "mysql")), "mysql", 520, 590, false)
+    let unencrypted = Profile(name: "dev-cache", kind: "redis", values: ["upstream_transport": "plaintext"],
+                              port: 16379, access: "session")
+    try render(Editor(EditItem(original: unencrypted.summary, kind: "redis")), "redis-plaintext", 520, 590, false)
     try render(Editor(EditItem(original: nil, kind: "env")), "new-secret", 520, 590, false)
     try render(
       Editor(EditItem(original: profiles[0], kind: "env")), "edit-secret", 520, 590, true)

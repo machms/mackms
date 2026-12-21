@@ -45,7 +45,7 @@ func TestRedisStandalone(t *testing.T) {
 	defer app.Close()
 	defer p.Close()
 	app.SetDeadline(time.Now().Add(4 * time.Second))
-	go forwardRedis(w, p, bufio.NewReader(p), remote, nil)
+	go forwardRedis(w, p, p, bufio.NewReader(p), remote, nil)
 	r := bufio.NewReader(app)
 	if result, err := line(r); err != nil || result != "+OK" {
 		t.Fatal(result, err)

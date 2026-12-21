@@ -173,6 +173,18 @@ struct ProxyDraft {
     entries[key] == nil && item.original?.fields.contains(key) == true
   }
 
+  var plaintextUpstream: Bool {
+    get {
+      if let mode = entries["upstream_transport"] { return mode == "plaintext" }
+      return item.original?.plaintextUpstream == true
+    }
+    set { entries["upstream_transport"] = newValue ? "plaintext" : "tls" }
+  }
+
+  func hiddenTLSField(_ key: String) -> Bool {
+    plaintextUpstream && (key == "tls_server_name" || key == "tls_cert_sha256")
+  }
+
   func required(_ field: InputField) -> Bool {
     field.required
       || (temporary && ["token", "expires"].contains(field.key))
@@ -196,7 +208,18 @@ struct ProxyDraft {
       throw Failure(L("配置没有变化。", "No changes to save."))
     }
     var changed = [String: String]()
-    for field in spec.fields where !retained(field.key) {
+    for field in spec.fields {
+      if hiddenTLSField(field.key) {
+        changed[field.key] = ""
+        continue
+      }
+      if field.key == "upstream_transport" {
+        // Preserve the implicit TLS default of older profiles on partial edits.
+        let explicit = item.original?.fields.contains(field.key) == true
+        changed[field.key] = plaintextUpstream ? "plaintext" : (explicit ? "tls" : "")
+        continue
+      }
+      if retained(field.key) { continue }
       let typed = entries[field.key] ?? ""
       let value = item.original == nil && typed.isEmpty ? field.preset : typed
       if value.isEmpty {
@@ -293,10 +316,31 @@ struct Editor: View {
     let key = field.key
     let label = field.label
     let binding = Binding(get: { proxy.entries[key] ?? "" }, set: { proxy.entries[key] = $0 })
-    if proxy.retained(key) {
+    if key == "upstream_transport" {
+      Picker(L("上游传输", "Upstream Transport"), selection: $proxy.plaintextUpstream) {
+        Text(L("TLS（校验证书）", "TLS (verified)")).tag(false)
+        Text(L("明文", "Plaintext")).tag(true)
+      }.pickerStyle(.segmented)
+      if proxy.plaintextUpstream {
+        Text(L(
+          "上游连接不加密，凭据和数据可能泄露。仅在可信网络或加密隧道内使用。保存时将清除上游证书域名和指纹。",
+          "Credentials and data may be exposed. Use only on a trusted network or encrypted tunnel. Saving clears the upstream TLS name and fingerprint."
+        )).foregroundStyle(.orange)
+      } else {
+        Text(L(
+          "默认校验上游主机名。通过 IP 或隧道连接时可填写证书域名。自签证书可填写经核对的服务器证书指纹。",
+          "The host is verified by default. For an IP or tunnel, enter the certificate name. For a self-signed certificate, pin its verified fingerprint."
+        )).foregroundStyle(.secondary)
+      }
+    } else if proxy.retained(key) {
       LabeledContent(label) {
         Text(L("已配置", "Configured")).foregroundStyle(.secondary)
         Button(L("替换", "Replace")) { proxy.entries[key] = "" }
+      }
+    } else if key == "local_tls" {
+      Picker(label, selection: binding) {
+        Text(L("仅明文（默认）", "Plaintext only (default)")).tag("")
+        Text(L("允许 TLS 和明文", "Allow TLS and plaintext")).tag("enabled")
       }
     } else if field.type == .select && !field.sensitive {
       Picker(label, selection: binding) {
@@ -388,6 +432,9 @@ struct Editor: View {
             if let issue = proxy.portIssue(model.profiles) {
               Text(issue).foregroundStyle(.red)
             }
+            if let localTLS = spec?.fields.first(where: { $0.key == "local_tls" }) {
+              input(localTLS)
+            }
             if let spec, spec.accessModes.count > 1 {
               Picker(L("访问策略", "Access Policy"), selection: $proxy.access) {
                 ForEach(spec.accessModes, id: \.self) { mode in
@@ -434,8 +481,8 @@ struct Editor: View {
             if item.original != nil {
               Text(
                 L(
-                  "更改上游地址、账号或认证方式时，需重新填写所有已配置字段。保存会断开现有连接。",
-                  "Re-enter all upstream fields when changing the address, account or authentication. Saving disconnects clients."
+                  "更改上游地址、账号、传输或认证方式时，需重新填写所有已配置字段。保存会断开现有连接。",
+                  "Re-enter all configured fields when changing the upstream address, account, transport or authentication. Saving disconnects clients."
                 )
               ).foregroundStyle(.secondary)
             }
@@ -453,13 +500,17 @@ struct Editor: View {
               Label(L("添加字段", "Add Field"), systemImage: "plus")
             }
           } else {
+            if let transport = spec?.fields.first(where: { $0.key == "upstream_transport" }) {
+              input(transport)
+            }
             ForEach(spec?.fields ?? [], id: \.key) { field in
               if field.key == "token" {
                 Toggle(L("临时凭据", "Temporary Credentials"), isOn: $proxy.temporary).onChange(of: proxy.temporary) { on in
                   for key in ["token", "expires"] { proxy.entries[key] = on ? nil : "" }
                 }
               }
-              if proxy.temporary || !["expires", "token"].contains(field.key) {
+              if field.key != "local_tls" && field.key != "upstream_transport" && !proxy.hiddenTLSField(field.key)
+                && (proxy.temporary || !["expires", "token"].contains(field.key)) {
                 input(field)
               }
             }

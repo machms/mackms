@@ -16,7 +16,7 @@
 
 ## Redis
 
-使用 TLS 连接缓存。主机名应与证书一致。
+默认校验上游 TLS 证书。本地可选 TLS，开启后同一端口也接受明文客户端。
 
 | 上游字段 | 说明 | 类型 | 必填 | 修改时需重新录入完整配置 |
 | --- | --- | --- | --- | --- |
@@ -25,6 +25,10 @@
 | username | ACL 用户名 | string | 否 | 是 |
 | password | 密码 | password | 是 | 否 |
 | db | 数据库编号 | integer | 否 | 否 |
+| upstream_transport | 上游传输（默认 TLS）（tls、plaintext） | select | 否 | 是 |
+| tls_server_name | 上游证书域名 | string | 否 | 是 |
+| tls_cert_sha256 | 上游证书 SHA-256 指纹 | string | 否 | 是 |
+| local_tls | 本地 TLS（临时证书）（enabled、disabled） | select | 否 | 否 |
 
 | 本地引用字段 | 默认环境变量 |
 | --- | --- |
@@ -35,7 +39,7 @@
 
 ## MySQL
 
-上游使用 TLS。host 填证书对应的主机名，port 填远程端口。
+默认校验上游 TLS 证书。本地可选 TLS，由客户端通过 SSLRequest 协商。
 
 | 上游字段 | 说明 | 类型 | 必填 | 修改时需重新录入完整配置 |
 | --- | --- | --- | --- | --- |
@@ -45,6 +49,9 @@
 | password | 密码 | password | 是 | 否 |
 | database | 默认数据库 | string | 否 | 否 |
 | local_tls | 本地 TLS（临时证书）（enabled、disabled） | select | 否 | 否 |
+| upstream_transport | 上游传输（默认 TLS）（tls、plaintext） | select | 否 | 是 |
+| tls_server_name | 上游证书域名 | string | 否 | 是 |
+| tls_cert_sha256 | 上游证书 SHA-256 指纹 | string | 否 | 是 |
 
 | 本地引用字段 | 默认环境变量 |
 | --- | --- |

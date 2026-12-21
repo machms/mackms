@@ -3,6 +3,7 @@ package redis
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -18,23 +19,49 @@ import (
 )
 
 func TestRedisTLS(t *testing.T) {
-	t.Run("process", func(t *testing.T) { checkRedisTLS(t, false) })
-	t.Run("fixed", func(t *testing.T) { checkRedisTLS(t, true) })
+	for _, tc := range []redisTransport{
+		{name: "process"},
+		{name: "fixed", fixed: true},
+		{name: "optional TLS with plaintext client", localTLS: true},
+		{name: "local TLS and pinned upstream", localTLS: true, clientTLS: true, pin: true},
+		{name: "local TLS and plaintext upstream", localTLS: true, clientTLS: true, plaintext: true, fixed: true},
+		{name: "explicit plaintext", plaintext: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkRedisTLS(t, tc) })
+	}
 }
 
-func checkRedisTLS(t *testing.T, fixed bool) {
+type redisTransport struct {
+	name                                       string
+	fixed, localTLS, clientTLS, plaintext, pin bool
+}
+
+func checkRedisTLS(t *testing.T, tc redisTransport) {
 	// Use an ephemeral test certificate that is valid only for the mock endpoint.
 	fixture := httptest.NewTLSServer(nil)
 	defer fixture.Close()
-	l, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{Certificates: fixture.TLS.Certificates})
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !tc.plaintext {
+		l = tls.NewListener(l, &tls.Config{Certificates: fixture.TLS.Certificates})
 	}
 	defer l.Close()
 	host, port, _ := net.SplitHostPort(l.Addr().String())
 	w := core.New(core.Profile{Kind: "redis", Access: "session", Values: map[string]string{"host": host, "port": port, "username": "server", "password": "test-only", "db": "2"}})
 	w.Roots = x509.NewCertPool()
-	w.Roots.AddCert(fixture.Certificate())
+	if tc.pin {
+		w.Config.Values["tls_cert_sha256"] = fmt.Sprintf("%x", sha256.Sum256(fixture.Certificate().Raw))
+	} else {
+		w.Roots.AddCert(fixture.Certificate())
+	}
+	if tc.localTLS {
+		w.Config.Values["local_tls"] = "enabled"
+	}
+	if tc.plaintext {
+		w.Config.Values["upstream_transport"] = "plaintext"
+	}
 	done := make(chan error, 1)
 	go func() {
 		c, err := l.Accept()
@@ -65,7 +92,7 @@ func checkRedisTLS(t *testing.T, fixed bool) {
 		done <- nil
 	}()
 	pass := "disposable"
-	if fixed {
+	if tc.fixed {
 		pass = "local-test-only"
 		if !w.Sessions.GrantWithUsername("opaque-id", pass, "local") {
 			t.Fatal("fixed login not registered")
@@ -74,7 +101,7 @@ func checkRedisTLS(t *testing.T, fixed bool) {
 		w.Sessions.Grant("local", pass)
 	}
 	defer w.Close()
-	if fixed {
+	if tc.fixed {
 		if _, err := w.Debug.Command("basic", "redis"); err != nil {
 			t.Fatal(err)
 		}
@@ -86,7 +113,7 @@ func checkRedisTLS(t *testing.T, fixed bool) {
 	if err := Start(w, local); err != nil {
 		t.Fatal(err)
 	}
-	if fixed {
+	if tc.fixed {
 		for _, args := range [][]string{{"AUTH", pass}, {"AUTH", "default", pass}, {"AUTH", "local", "wrong"}} {
 			conn, err := net.DialTimeout("tcp", local.Addr().String(), time.Second)
 			if err != nil {
@@ -107,6 +134,17 @@ func checkRedisTLS(t *testing.T, fixed bool) {
 	}
 	defer app.Close()
 	app.SetDeadline(time.Now().Add(5 * time.Second))
+	if tc.clientTLS {
+		// Only the local test client accepts this listener's temporary certificate.
+		conn := tls.Client(app, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
+		if err := conn.Handshake(); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.ConnectionState().PeerCertificates[0].VerifyHostname("127.0.0.1"); err != nil {
+			t.Fatal(err)
+		}
+		app = conn
+	}
 	sendCommand(app, "HELLO", "3", "AUTH", "local", pass, "SETNAME", "demo")
 	r := bufio.NewReader(app)
 	if s, err := line(r); s != "%0" || err != nil {
@@ -121,10 +159,14 @@ func checkRedisTLS(t *testing.T, fixed bool) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if fixed {
+	if tc.fixed {
 		log, err := w.Debug.Command("read", "redis")
+		connected := "upstream.tls_connected"
+		if tc.plaintext {
+			connected = "upstream.plaintext_connected"
+		}
 		if err != nil || !bytes.Contains(log, []byte("redis.local_auth_failed")) ||
-			!bytes.Contains(log, []byte("upstream.tls_connected")) || !bytes.Contains(log, []byte("redis.forward")) {
+			!bytes.Contains(log, []byte(connected)) || !bytes.Contains(log, []byte("redis.forward")) {
 			t.Fatal("missing Redis diagnostic events", err)
 		}
 		for _, hidden := range []string{"opaque-id", "test-only", "wrong", "SETNAME", "demo", "PONG"} {
@@ -132,6 +174,66 @@ func checkRedisTLS(t *testing.T, fixed bool) {
 				t.Error("debug log exposed Redis credentials or data")
 			}
 		}
+	}
+}
+
+func TestRedisRejectsPlaintextResponseWithoutDowngrade(t *testing.T) {
+	up, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+	host, port, _ := net.SplitHostPort(up.Addr().String())
+	w := core.New(core.Profile{Kind: "redis", Access: "session", Values: map[string]string{
+		"host": host, "port": port, "password": "upstream-only",
+	}})
+	defer w.Close()
+	w.Debug.Command("basic", "redis")
+	w.Sessions.Grant("user", "local-only")
+	local, err := w.ListenExtra()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = Start(w, local); err != nil {
+		t.Fatal(err)
+	}
+	app, err := net.DialTimeout("tcp", local.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	app.SetDeadline(time.Now().Add(3 * time.Second))
+	if err = sendCommand(app, "AUTH", "user", "local-only"); err != nil {
+		t.Fatal(err)
+	}
+	up.(*net.TCPListener).SetDeadline(time.Now().Add(time.Second))
+	conn, err := up.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(2 * time.Second))
+	var prefix [1]byte
+	if _, err := io.ReadFull(conn, prefix[:]); err != nil || prefix[0] != 0x16 {
+		t.Fatal("missing ClientHello", err)
+	}
+	io.WriteString(conn, "-ERR hidden upstream response\r\n")
+	wire, _ := io.ReadAll(conn)
+	if bytes.Contains(wire, []byte("upstream-only")) || bytes.Contains(wire, []byte("local-only")) {
+		t.Fatal("credentials sent to plaintext endpoint")
+	}
+	msg, err := line(bufio.NewReader(app))
+	if err != nil || !strings.Contains(msg, "TLS") || strings.Contains(msg, "hidden") {
+		t.Fatal("missing sanitized TLS error", msg, err)
+	}
+	log, _ := w.Debug.Command("read", "redis")
+	if !bytes.Contains(log, []byte("upstream.tls_failed")) || !bytes.Contains(log, []byte("tls_record")) || bytes.Contains(log, []byte("hidden")) {
+		t.Fatal("unexpected debug reply", string(log))
+	}
+	up.(*net.TCPListener).SetDeadline(time.Now().Add(50 * time.Millisecond))
+	if retry, err := up.Accept(); err == nil {
+		retry.Close()
+		t.Fatal("unexpected reconnect")
 	}
 }
 
@@ -171,7 +273,7 @@ func TestRedisSecondaryAuthNeverForwarded(t *testing.T) {
 			go func() {
 				defer c.Close()
 				defer up.Close()
-				forwardRedis(w, c, bufio.NewReader(c), up, nil)
+				forwardRedis(w, c, c, bufio.NewReader(c), up, nil)
 			}()
 			reader := bufio.NewReader(server)
 			if args, err := readCommand(reader); err != nil || !slices.Equal(args, []string{"AUTH", "fixture"}) {

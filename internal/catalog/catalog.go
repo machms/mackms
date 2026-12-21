@@ -50,6 +50,9 @@ func (d Definition) Field(key string) (Field, bool) {
 // Validate is also applied in the worker before binding any local port. No
 // errors here may contain values provided in the profile.
 func (d Definition) Validate(values map[string]string) error {
+	if values["upstream_transport"] == "plaintext" && (values["tls_server_name"] != "" || values["tls_cert_sha256"] != "") {
+		return errors.New(locale.Text("明文上游不能设置 TLS 证书域名或指纹", "Plaintext upstreams cannot use a TLS server name or certificate fingerprint"))
+	}
 	for key, value := range values {
 		limit := 4096
 		if key == "jump_hosts" || key == "private_key" || key == "certificate" {

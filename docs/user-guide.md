@@ -97,6 +97,26 @@ mkms run -p orders-dev -- /bin/sh -c \
 
 以后换令牌时，点「全部密钥 → 编辑 → 替换」，录入新值并保存。Profile 只记录映射，下次启动程序就会使用新值。要清理练习数据，先删除示例 Profile，再删除自己创建的测试条目。
 
+## MySQL 和 Redis 的 TLS 设置
+
+在「代理配置」中新增或编辑 MySQL、Redis 代理。两段连接分别设置，保存后重新启动代理。
+
+- **本地 TLS** 位于「基本信息」，默认只接受明文。选择「允许 TLS 和明文」后，MySQL 客户端可用 `SSLRequest`，Redis 客户端可用 `rediss://`。同一回环端口仍接受明文。代理每次启动生成临时自签证书，请确认客户端的证书信任要求。CLI 对应 `local_tls=enabled`。
+- **上游传输** 位于「上游信息」，新旧配置都默认使用 TLS 并校验证书。CLI 的 `upstream_transport` 留空或填 `tls` 即可。更改上游传输、证书域名或指纹时，需要重新填写已配置字段。握手失败不会自动降级。
+
+在「正在运行」打开调试日志并重连。`reason="tls_certificate"` 表示上游证书校验失败，可根据 `cause` 排查。
+
+| 日志 | 处理方法 |
+| --- | --- |
+| `hostname_mismatch` | 核对上游主机。通过 IP、别名或隧道连接时，在「上游证书域名」填证书包含的域名，如 `db.example.test`。该字段 `tls_server_name` 用于 TLS 握手和名称校验，连接地址保持不变。 |
+| `unknown_authority` | 检查服务端证书链和本机对签发 CA 的信任。使用私有或自动生成的证书时，也可固定服务器证书指纹。 |
+| `expired`、`not_yet_valid`、`incompatible_usage` | 检查时钟、证书有效期和服务器认证用途。必要时请管理员更换证书。 |
+| `fingerprint_mismatch` | 暂停连接，通过可信渠道核对是否更换了证书。 |
+
+**固定证书指纹**时，请管理员在服务器上对实际使用的服务器证书执行 `openssl x509 -in server-cert.pem -noout -sha256 -fingerprint`。核对后将等号右侧的 64 位十六进制值填入「上游证书 SHA-256 指纹」`tls_cert_sha256`，可保留字节间的冒号。不要填写 CA 指纹或私钥。此时代理只信任该服务器证书，仍校验有效期和用途。域名留空时以指纹确认身份，填写后还会验证域名。证书轮换后需重新核对并更新指纹。
+
+**上游未启用 TLS** 时，先核对端口。Redis 的 `upstream.tls_failed` 仅表示 TLS 握手失败，`reason="tls_record"` 表示收到了无效的 TLS 记录。确认是明文端口且位于可信网络或加密隧道内，才选择「明文」或在 CLI 填 `plaintext`，并留空证书域名和指纹。明文上游会暴露查询、结果以及 [Redis AUTH 口令](https://redis.io/docs/latest/operate/oss_and_stack/management/security/#authentication)。启用本地 TLS 只保护客户端到本机代理这一段。
+
 ## 通过本机代理连接 Redis
 
 客户端只需要连接本机地址，MacKMS 负责用上游凭据连接 Redis。这个例子需要一个支持 TLS 的 Redis 服务，以及有权执行 `PING` 的账号。如果手头没有服务器，可以先[离线测试 HTTP 路径](#离线测试-http-路径)。

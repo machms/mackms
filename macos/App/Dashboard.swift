@@ -523,6 +523,9 @@ struct Dashboard: View {
         Image(systemName: proxySpecs[p.kind]?.icon ?? "network").font(.title2).foregroundStyle(.tint)
         VStack(alignment: .leading, spacing: 6) {
           Text(p.name).font(.headline).lineLimit(1).truncationMode(.middle).help(p.name)
+          if p.plaintextUpstream == true {
+            Label(L("上游明文", "Plaintext upstream"), systemImage: "lock.open").foregroundStyle(.orange)
+          }
           if let detail = HTTPConfig.localizedSummary(p.detail) { Text(detail).font(.callout) }
           let policy = accessLabel(p.access, p.kind, p.localUsername != nil)
           Text("\(proxySpecs[p.kind]?.name ?? p.kind) · \(policy) · 127.0.0.1:\(String(p.port ?? 0))")

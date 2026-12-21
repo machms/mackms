@@ -101,4 +101,4 @@ mkms run \
 
 应用需使用上面的 endpoint、区域和桶名。请勿将本地 `session_token` 当作云端 STS 令牌传入 `AWS_SESSION_TOKEN`。旧有 `X-KMS-Session` 请求头仍可单独使用。代理核验签名和时间后，使用上游凭据重新签名。只支持[已开放的对象操作](../README.md#s3-和阿里云-oss-的客户端桶名)。
 
-MySQL 的 `local_tls` 设为 `enabled` 时，代理支持客户端发起 SSLRequest，临时自签证书用于本机开发。请确认驱动的证书信任要求。上游始终独立建立并验证 TLS 连接。
+MySQL 的 `local_tls` 设为 `enabled` 时，代理支持客户端发起 SSLRequest，临时自签证书用于本机开发。请确认驱动的证书信任要求。[本地 TLS 和上游传输](user-guide.md#mysql-和-redis-的-tls-设置)独立设置，上游默认校验证书。

@@ -123,7 +123,11 @@ struct Profile: Codable {
   var relay: String?
   var router: Bool?
 
-  // The default database or index is the only upstream value shared with the app. It is not a credential.
+  // Expose only the local client's database and the transport warning.
+  var plaintextUpstream: Bool {
+    (kind == "mysql" || kind == "redis") && values["upstream_transport"] == "plaintext"
+  }
+
   var clientDatabase: String? {
     let key = kind == "mysql" ? "database" : kind == "redis" ? "db" : nil
     return key.flatMap { values[$0] }.flatMap { $0.isEmpty ? nil : $0 }
@@ -135,7 +139,7 @@ struct Profile: Codable {
       version: version, group: http?.group, detail: http?.summary,
       localUsername: localLogin?.username,
       bucketMode: bucketMode, capture: capture, interceptor: interceptor, interceptorSHA256: interceptorSHA256,
-      clientDatabase: clientDatabase)
+      clientDatabase: clientDatabase, plaintextUpstream: plaintextUpstream ? true : nil)
   }
 }
 
@@ -155,6 +159,7 @@ struct Summary: Codable, Identifiable {
   var interceptor: String?
   var interceptorSHA256: String?
   var clientDatabase: String?
+  var plaintextUpstream: Bool?
 }
 
 enum DebugCommand: String, Codable {

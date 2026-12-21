@@ -1091,6 +1091,32 @@ private final class PendingAuthentication: LAContext {
       }
       let local = spec.localValues(port: 12345, grant: "local-id", secret: "local-secret")
       precondition(Set(local.keys) == Set(spec.localFields))
+      if spec.id == "mysql" || spec.id == "redis" {
+        precondition(created.summary.plaintextUpstream == nil)
+        let pin = String(repeating: "ab", count: 32)
+        for change in [
+          ["upstream_transport": "plaintext"], ["tls_cert_sha256": pin],
+          ["tls_server_name": "db.example.test"],
+        ] {
+          var partial = sample(spec.id)
+          partial.version = created.version
+          partial.values = change
+          rejected(partial)
+        }
+        var clear = sample(spec.id, ["upstream_transport": "plaintext", "local_tls": "enabled"])
+        clear.version = created.version
+        try run(clear)
+        let plaintext = try store.get(created.name)
+        precondition(plaintext.summary.plaintextUpstream == true && lastReason.contains("明文"))
+        precondition(!lastReason.contains("sample-upstream") && !lastReason.contains("127.0.0.1"))
+        var tls = sample(spec.id, ["upstream_transport": "tls", "local_tls": "", "tls_cert_sha256": pin])
+        tls.version = plaintext.version
+        try run(tls)
+        let secured = try store.get(created.name)
+        let summary = try JSONEncoder().encode(secured.summary)
+        precondition(secured.summary.plaintextUpstream == nil && !lastReason.contains("明文"))
+        precondition(!String(decoding: summary, as: UTF8.self).contains(pin))
+      }
       if spec.id == "trino" {
         precondition(local == [
           "host": "127.0.0.1", "port": "12345", "username": "local-id",
@@ -1122,6 +1148,8 @@ private final class PendingAuthentication: LAContext {
     }
     invalidFields("redis", ["db": "-1"])
     invalidFields("mysql", ["port": "65536"])
+    invalidFields("mysql", ["upstream_transport": "plaintext", "tls_server_name": "db.example.test"])
+    invalidFields("redis", ["upstream_transport": "plaintext", "tls_cert_sha256": String(repeating: "ab", count: 32)])
     invalidFields("kafka", ["mechanism": "NONE"])
     invalidFields("kafka", ["brokers": "test:9093,TEST:9093"])
     invalidFields("kafka", ["brokers": "test:65536"])
