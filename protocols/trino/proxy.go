@@ -1,4 +1,4 @@
-// Package trino proxies Trino's direct client protocol through a fixed HTTPS coordinator.
+// Package trino proxies Trino's direct client protocol through a fixed HTTP or HTTPS coordinator.
 package trino
 
 import (
@@ -29,13 +29,13 @@ type connKey struct{}
 type policyFunc func(context.Context, any) (bool, error)
 
 type gateway struct {
-	r                *core.Runtime
-	local, authority string
-	upstream         *http.Transport
-	queries          queryTable
-	reading          chan struct{}
-	policy           policyFunc
-	checking         chan struct{}
+	r                        *core.Runtime
+	local, scheme, authority string
+	upstream                 *http.Transport
+	queries                  queryTable
+	reading                  chan struct{}
+	policy                   policyFunc
+	checking                 chan struct{}
 }
 
 func Start(r *core.Runtime, l net.Listener) error {
@@ -52,8 +52,23 @@ func Start(r *core.Runtime, l net.Listener) error {
 
 func start(r *core.Runtime, l net.Listener, policy policyFunc) error {
 	v := r.Config.Values
-	if r.Config.Access != "session" || len(v["host"]) > 253 ||
-		(v["auth"] == "JWT" && strings.IndexFunc(v["password"], func(c rune) bool { return c < 33 || c > 126 }) >= 0) {
+	if r.Config.Access != "session" || len(v["host"]) > 253 {
+		return errors.New("invalid Trino configuration")
+	}
+	switch v["auth"] {
+	case "PASSWORD":
+		if v["password"] == "" {
+			return errors.New("invalid Trino configuration")
+		}
+	case "JWT":
+		if v["password"] == "" || strings.IndexFunc(v["password"], func(c rune) bool { return c < 33 || c > 126 }) >= 0 {
+			return errors.New("invalid Trino configuration")
+		}
+	case "NONE":
+		if v["password"] != "" {
+			return errors.New("invalid Trino configuration")
+		}
+	default:
 		return errors.New("invalid Trino configuration")
 	}
 	host := v["host"]
@@ -61,9 +76,14 @@ func start(r *core.Runtime, l net.Listener, policy policyFunc) error {
 	if err != nil || port == 0 {
 		return errors.New("invalid Trino port")
 	}
+	scheme := "https"
+	if r.PlaintextUpstream() {
+		scheme = "http"
+	}
 	g := &gateway{
 		r:         r,
 		local:     l.Addr().String(),
+		scheme:    scheme,
 		authority: net.JoinHostPort(host, strconv.Itoa(int(port))),
 		upstream: &http.Transport{
 			DialContext:            (&net.Dialer{Timeout: 8 * time.Second}).DialContext,
@@ -154,7 +174,7 @@ func (g *gateway) forward(ctx context.Context, r *http.Request, path string, tra
 	if r.Method == http.MethodPost {
 		sql = r.Body
 	}
-	out, err := http.NewRequestWithContext(ctx, r.Method, "https://"+g.authority+path, sql)
+	out, err := http.NewRequestWithContext(ctx, r.Method, g.scheme+"://"+g.authority+path, sql)
 	if err != nil {
 		return nil, err
 	}
@@ -180,9 +200,10 @@ func (g *gateway) forward(ctx context.Context, r *http.Request, path string, tra
 		}
 	}
 	out.Header.Set("X-Trino-User", v["username"])
-	if v["auth"] == "JWT" {
+	switch v["auth"] {
+	case "JWT":
 		out.Header.Set("Authorization", "Bearer "+v["password"])
-	} else {
+	case "PASSWORD":
 		out.SetBasicAuth(v["username"], v["password"])
 	}
 	// RoundTrip never follows redirects. Do not replay a SQL submission.
@@ -246,6 +267,10 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		trace.TransportError("trino.forward_failed", err)
+		if msg := core.TLSFailureMessage(err); msg != "" {
+			reject(w, 42003, msg)
+			return
+		}
 		reject(w, 42003, locale.Text("Trino 请求失败，请确认查询状态", "Trino request failed. Check the query status."))
 		return
 	}
@@ -300,7 +325,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		invalid()
 		return
 	}
-	result, err := parsePage(raw, g.authority)
+	result, err := parsePage(raw, g.scheme, g.authority)
 	if err != nil {
 		invalid()
 		return

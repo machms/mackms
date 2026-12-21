@@ -23,7 +23,7 @@ type queryPolicy interface {
 	Allow(context.Context, any) (bool, error)
 }
 
-// One authentication handler and one TLS upstream per downstream connection.
+// One authentication handler and one upstream per downstream connection.
 type mysqlSession struct {
 	server.EmptyHandler
 	owner    *core.Runtime
@@ -52,19 +52,21 @@ func (s *mysqlSession) OnAuthFailure(*server.Conn, error) {
 	s.owner.Trace(s.local).Log("mysql.local_auth_failed")
 }
 
-func (s *mysqlSession) OnAuthSuccess(local *server.Conn) error {
-	if !s.owner.Sessions.Authorize(s.local, local.GetUser(), s.password) {
-		return errors.New("session expired")
-	}
-	s.password = ""
+func (s *mysqlSession) connectUpstream(local *server.Conn) (remote *client.Conn, err error) {
 	v := s.owner.Config.Values
-	if s.db == "" {
-		s.db = v["database"]
-	}
 	addr := net.JoinHostPort(v["host"], v["port"])
 	ctx := s.owner.Sessions.Context(s.local)
-	remote, err := client.ConnectWithDialer(ctx, "tcp", addr, v["username"], v["password"], s.db, core.UpstreamDialer(s.local), func(c *client.Conn) error {
-		c.SetTLSConfig(s.owner.TLSConfig(v["host"]))
+	// go-mysql can panic if a non-TLS server refuses a requested RSA key.
+	// Reject this handshake only. Closing the local session cancels the dialer.
+	defer func() {
+		if recover() != nil {
+			err = errors.New("invalid upstream handshake")
+		}
+	}()
+	return client.ConnectWithDialer(ctx, "tcp", addr, v["username"], v["password"], s.db, core.UpstreamDialer(s.local), func(c *client.Conn) error {
+		if !s.owner.PlaintextUpstream() {
+			c.SetTLSConfig(s.owner.TLSConfig(v["host"]))
+		}
 		c.UnsetCapability(mysql.CLIENT_QUERY_ATTRIBUTES | mysql.CLIENT_LOCAL_FILES | mysql.CLIENT_MULTI_STATEMENTS)
 		if !local.HasCapability(mysql.CLIENT_DEPRECATE_EOF) {
 			c.UnsetCapability(mysql.CLIENT_DEPRECATE_EOF)
@@ -86,9 +88,30 @@ func (s *mysqlSession) OnAuthSuccess(local *server.Conn) error {
 		}
 		return c.SetCollation(collation.Name)
 	})
+}
+
+func (s *mysqlSession) OnAuthSuccess(local *server.Conn) error {
+	if !s.owner.Sessions.Authorize(s.local, local.GetUser(), s.password) {
+		return errors.New("session expired")
+	}
+	s.password = ""
+	if s.db == "" {
+		s.db = s.owner.Config.Values["database"]
+	}
+	remote, err := s.connectUpstream(local)
 	if err != nil {
 		s.owner.Trace(s.local).TransportError("mysql.upstream_handshake_failed", err)
-		return errors.New("upstream authentication failed")
+		if message := core.TLSFailureMessage(err); message != "" {
+			return errors.New(message)
+		}
+		var failure *mysql.MyError
+		if errors.As(err, &failure) {
+			return errors.New("upstream authentication failed")
+		}
+		if !s.owner.PlaintextUpstream() {
+			return errors.New("upstream handshake failed (check TLS support and port)")
+		}
+		return errors.New("upstream handshake failed (check upstream transport and port)")
 	}
 	// HasCapability on the go-mysql client reports requested optional bits.
 	// CapabilityString reports the negotiated intersection with the server.
@@ -104,14 +127,10 @@ func (s *mysqlSession) OnAuthSuccess(local *server.Conn) error {
 }
 
 func Start(w *core.Runtime, l net.Listener) error {
-	var localTLS *tls.Config
 	var policy queryPolicy
-	var err error
-	if w.Config.Values["local_tls"] == "enabled" {
-		localTLS, err = loopbackTLS()
-		if err != nil {
-			return err
-		}
+	localTLS, err := w.LoopbackTLS()
+	if err != nil {
+		return err
 	}
 	if w.Config.Interceptor != "" {
 		plugin, err := interceptor.Load("mysql", w.Config.Interceptor)

@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/machms/mackms/internal/catalog"
 )
 
 func TestCLIPublicNames(t *testing.T) {
@@ -423,7 +425,8 @@ func TestCLIProtocolInput(t *testing.T) {
 	if err := edit("proxy", "add", []string{"cache", "--type", "redis"}, send, read); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(prompts, []string{"host", "port", "username", "password", "db"}) ||
+	if !slices.Equal(prompts, []string{"host", "port", "username", "password", "db", "upstream_transport", "tls_server_name", "tls_cert_sha256", "local_tls"}) ||
+		saved.Values["upstream_transport"] != "" || saved.Values["local_tls"] != "" ||
 		saved.Kind != "redis" || saved.Values["port"] != "6379" || saved.Port != 16379 || saved.Access != "session" {
 		t.Fatal("CLI did not use generated field order and defaults")
 	}
@@ -497,5 +500,130 @@ func TestProxyBucketMode(t *testing.T) {
 		if err == nil || strings.Contains(err.Error(), "sample-private-bucket") {
 			t.Fatal("invalid mode accepted or disclosed")
 		}
+	}
+}
+
+func TestProxyPartialUpdateCLI(t *testing.T) {
+	statusReply := reply{Profiles: []summary{{
+		Name: "cache", Kind: "redis", Version: "v1", Access: "session", Port: 16379,
+		Fields: []string{"host", "port", "password"},
+	}}}
+	var sent []request
+	send := func(q request) (reply, error) {
+		if q.Action == "status" {
+			return statusReply, nil
+		}
+		sent = append(sent, q)
+		return reply{}, nil
+	}
+
+	// Single-field update prompts only that field and sends only that key.
+	var prompts []string
+	err := edit("proxy", "update", []string{"cache", "--fields", "host"}, send, func(prompt string) (string, error) {
+		key, _, _ := strings.Cut(prompt, " ")
+		prompts = append(prompts, key)
+		return "new.example.test", nil
+	})
+	if err != nil || !slices.Equal(prompts, []string{"host"}) || len(sent) != 1 ||
+		!reflect.DeepEqual(sent[0].Values, map[string]string{"host": "new.example.test"}) {
+		t.Fatalf("single-field update mismatch: prompts=%v sent=%v err=%v", prompts, sent, err)
+	}
+
+	// Multi-field update with empty input explicitly sends "" to clear optional field.
+	sent, prompts = nil, nil
+	err = edit("proxy", "update", []string{"cache", "--fields", "upstream_transport,tls_server_name"}, send, func(prompt string) (string, error) {
+		key, _, _ := strings.Cut(prompt, " ")
+		prompts = append(prompts, key)
+		if key == "upstream_transport" {
+			return "plaintext", nil
+		}
+		return "", nil
+	})
+	if err != nil || !slices.Equal(prompts, []string{"upstream_transport", "tls_server_name"}) || len(sent) != 1 ||
+		!reflect.DeepEqual(sent[0].Values, map[string]string{"upstream_transport": "plaintext", "tls_server_name": ""}) {
+		t.Fatalf("multi-field update mismatch: prompts=%v sent=%v err=%v", prompts, sent, err)
+	}
+
+	// Invalid, empty, duplicate, unknown --fields and --fields on proxy add fail before prompting.
+	for _, tc := range []struct {
+		op   string
+		args []string
+	}{
+		{"update", []string{"cache", "--fields", "unknown_field"}},
+		{"update", []string{"cache", "--fields", ""}},
+		{"update", []string{"cache", "--fields", "host,"}},
+		{"update", []string{"cache", "--fields", "host,host"}},
+		{"update", []string{"cache", "--fields", "host", "--fields", "port"}},
+		{"add", []string{"cache", "--type", "redis", "--fields", "host"}},
+	} {
+		sent = nil
+		err := edit("proxy", tc.op, tc.args, send, func(prompt string) (string, error) {
+			t.Fatalf("unexpected prompt %q for %s %v", prompt, tc.op, tc.args)
+			return "", nil
+		})
+		if err == nil || len(sent) != 0 {
+			t.Fatalf("expected pre-prompt error for %s %v, got err=%v sent=%v", tc.op, tc.args, err, sent)
+		}
+	}
+
+	// Non-empty invalid value on --fields update fails local ValidateField check before save.
+	sent = nil
+	err = edit("proxy", "update", []string{"cache", "--fields", "upstream_transport"}, send, func(string) (string, error) {
+		return "invalid-mode", nil
+	})
+	if err == nil || len(sent) != 0 {
+		t.Fatalf("expected local field validation error, got err=%v sent=%v", err, sent)
+	}
+	if err := catalog.Protocols["redis"].ValidateField("upstream_transport", "plaintext"); err != nil {
+		t.Fatalf("ValidateField rejected valid value: %v", err)
+	}
+	if err := catalog.Protocols["redis"].ValidateField("tls_server_name", ""); err != nil {
+		t.Fatalf("ValidateField rejected empty clear value: %v", err)
+	}
+	if catalog.Protocols["redis"].ValidateField("unknown_field", "x") == nil {
+		t.Fatal("ValidateField accepted unknown field")
+	}
+	if catalog.Protocols["redis"].ValidateField("host", "bad\x00value") == nil {
+		t.Fatal("ValidateField accepted NUL")
+	}
+	if catalog.Protocols["redis"].ValidateField("host", strings.Repeat("a", 4097)) == nil {
+		t.Fatal("ValidateField accepted oversized field")
+	}
+	if err := catalog.Protocols["ssh"].ValidateField("private_key", strings.Repeat("k", 5000)); err != nil {
+		t.Fatalf("ValidateField rejected valid ssh private_key length: %v", err)
+	}
+
+	// No-arg update: Return keeps all existing fields (values empty) and marks configured prompts.
+	sent = nil
+	var fullPrompts []string
+	err = edit("proxy", "update", []string{"cache"}, send, func(prompt string) (string, error) {
+		fullPrompts = append(fullPrompts, prompt)
+		return "", nil
+	})
+	if err != nil || len(sent) != 1 || sent[0].Values == nil || len(sent[0].Values) != 0 {
+		t.Fatalf("no-arg all-return update mismatch: sent=%v err=%v", sent, err)
+	}
+	if len(fullPrompts) != len(catalog.Protocols["redis"].Fields) {
+		t.Fatalf("expected all redis fields prompted, got %v", fullPrompts)
+	}
+	for _, p := range fullPrompts {
+		key, _, _ := strings.Cut(p, " ")
+		hasKeep := strings.Contains(p, "回车保留原值") || strings.Contains(p, "press Return to keep")
+		wantKeep := key == "host" || key == "port" || key == "password"
+		if hasKeep != wantKeep {
+			t.Fatalf("prompt %q keep hint=%v want=%v", p, hasKeep, wantKeep)
+		}
+	}
+
+	// No-arg update: entering only host sends only host.
+	sent = nil
+	err = edit("proxy", "update", []string{"cache"}, send, func(prompt string) (string, error) {
+		if strings.HasPrefix(prompt, "host ") {
+			return "next.example.test", nil
+		}
+		return "", nil
+	})
+	if err != nil || len(sent) != 1 || !reflect.DeepEqual(sent[0].Values, map[string]string{"host": "next.example.test"}) {
+		t.Fatalf("no-arg host-only update mismatch: sent=%v err=%v", sent, err)
 	}
 }

@@ -80,6 +80,7 @@ func (d DebugCapture) TransportError(event string, err error) {
 	}
 	var dns *net.DNSError
 	var cert *tls.CertificateVerificationError
+	var header tls.RecordHeaderError
 	var network net.Error
 	reason := "other"
 	switch {
@@ -88,7 +89,10 @@ func (d DebugCapture) TransportError(event string, err error) {
 	case errors.As(err, &dns):
 		reason = "dns"
 	case errors.As(err, &cert):
-		reason = "tls_certificate"
+		d.Log(event, "reason", "tls_certificate", "cause", certificateCause(cert.Err))
+		return
+	case errors.As(err, &header):
+		reason = "tls_record"
 	case errors.As(err, &network) && network.Timeout():
 		reason = "timeout"
 	case errors.Is(err, syscall.ECONNREFUSED):

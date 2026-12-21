@@ -109,12 +109,20 @@ func TestDebugRingBounds(t *testing.T) {
 func TestTransportErrorsHideDetails(t *testing.T) {
 	var log DebugLog
 	debugReply(t, &log, "basic", "basic")
+	certErr := &tls.CertificateVerificationError{Err: errors.New("secret")}
+	log.Capture().TransportError("network.error", certErr)
+	lines := debugReply(t, &log, "basic", "basic")
+	if len(lines) != 1 || !strings.HasSuffix(lines[0], " reason=\"tls_certificate\" cause=\"invalid\"") ||
+		strings.Contains(lines[0]+TLSFailureMessage(certErr), "secret") {
+		t.Fatal("certificate failure leaked details")
+	}
+	debugReply(t, &log, "clear", "basic")
 	for _, test := range []struct {
 		err    error
 		reason string
 	}{
 		{&net.DNSError{Name: "secret.test"}, "dns"},
-		{&tls.CertificateVerificationError{Err: errors.New("secret")}, "tls_certificate"},
+		{tls.RecordHeaderError{Msg: "secret"}, "tls_record"},
 		{context.DeadlineExceeded, "timeout"},
 		{context.Canceled, "canceled"},
 		{syscall.ECONNREFUSED, "connection_refused"},

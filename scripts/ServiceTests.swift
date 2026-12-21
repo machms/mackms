@@ -1091,19 +1091,247 @@ private final class PendingAuthentication: LAContext {
       }
       let local = spec.localValues(port: 12345, grant: "local-id", secret: "local-secret")
       precondition(Set(local.keys) == Set(spec.localFields))
+      var latest = created
+      if spec.supportsUpstreamTransport {
+        precondition(created.summary.plaintextUpstream == nil)
+        let pin = String(repeating: "ab", count: 32)
+        // Partial updates to target and TLS fields must succeed and preserve untouched credentials.
+        var sni = sample(spec.id)
+        sni.version = latest.version
+        sni.values = ["tls_server_name": "db.example.test"]
+        try run(sni)
+        let withSNI = try store.get(created.name)
+        precondition(withSNI.values["tls_server_name"] == "db.example.test")
+        for key in ["host", "port", "username", "password", "ak", "sk", "brokers"]
+        where created.values[key] != nil {
+          precondition(withSNI.values[key] == created.values[key])
+        }
+        precondition(!lastReason.contains("原有凭据将用于更新后的上游"))
+        precondition(!lastReason.contains("sample-upstream") && !lastReason.contains("127.0.0.1"))
+
+        var cert = sample(spec.id)
+        cert.version = withSNI.version
+        cert.values = ["tls_cert_sha256": pin]
+        try run(cert)
+        let withPin = try store.get(created.name)
+        precondition(withPin.values["tls_server_name"] == "db.example.test")
+        precondition(withPin.values["tls_cert_sha256"] == pin)
+        let pinSummary = String(decoding: try JSONEncoder().encode(withPin.summary), as: UTF8.self)
+        precondition(!pinSummary.contains(pin))
+
+        var clear = sample(spec.id)
+        clear.version = withPin.version
+        clear.values = ["upstream_transport": "plaintext"]
+        if spec.id == "mysql" || spec.id == "redis" {
+          clear.values?["local_tls"] = "enabled"
+        }
+        try run(clear)
+        let plaintext = try store.get(created.name)
+        precondition(plaintext.summary.plaintextUpstream == true && lastReason.contains("明文"))
+        precondition(plaintext.values["tls_server_name"] == nil)
+        precondition(plaintext.values["tls_cert_sha256"] == nil)
+        for key in ["host", "port", "username", "password", "ak", "sk", "brokers"]
+        where created.values[key] != nil {
+          precondition(plaintext.values[key] == created.values[key])
+        }
+        if spec.id == "mysql" || spec.id == "redis" {
+          precondition(plaintext.summary.localTLS == true)
+        }
+        precondition(!lastReason.contains("原有凭据将用于更新后的上游"))
+        precondition(!lastReason.contains("sample-upstream") && !lastReason.contains("127.0.0.1"))
+
+        // Explicit contradictory fields in the same request must still be rejected.
+        var badSNI = sample(spec.id)
+        badSNI.version = plaintext.version
+        badSNI.values = ["upstream_transport": "plaintext", "tls_server_name": "db.example.test"]
+        rejected(badSNI)
+        var badPin = sample(spec.id)
+        badPin.version = plaintext.version
+        badPin.values = ["upstream_transport": "plaintext", "tls_cert_sha256": pin]
+        rejected(badPin)
+
+        var tls = sample(spec.id)
+        tls.version = plaintext.version
+        tls.values = ["upstream_transport": "tls", "tls_cert_sha256": pin]
+        if spec.id == "mysql" || spec.id == "redis" {
+          tls.values?["local_tls"] = "disabled"
+        }
+        try run(tls)
+        let secured = try store.get(created.name)
+        let summary = try JSONEncoder().encode(secured.summary)
+        precondition(secured.summary.plaintextUpstream == nil && !lastReason.contains("明文"))
+        if spec.id == "mysql" || spec.id == "redis" {
+          precondition(secured.summary.localTLS == false)
+          var clearLocal = sample(spec.id)
+          clearLocal.version = secured.version
+          clearLocal.values = ["local_tls": ""]
+          try run(clearLocal)
+          let clearedLocal = try store.get(created.name)
+          precondition(clearedLocal.summary.localTLS == nil && clearedLocal.values["local_tls"] == nil)
+          latest = clearedLocal
+        } else {
+          latest = secured
+        }
+        let summaryJSON = String(decoding: summary, as: UTF8.self)
+        precondition(!summaryJSON.contains(pin))
+        for secretKey in ["host", "username", "password", "ak", "sk", "brokers"] {
+          if let val = secured.values[secretKey], !val.isEmpty, val != "1" {
+            precondition(!summaryJSON.contains(val), "Summary leaked \(spec.id).\(secretKey)")
+          }
+        }
+      }
+      if spec.id == "mysql" || spec.id == "redis" || spec.id == "trino" || spec.id == "ssh" {
+        var hostEdit = sample(spec.id)
+        hostEdit.version = latest.version
+        hostEdit.values = ["host": "new.example.test"]
+        try run(hostEdit)
+        let moved = try store.get(created.name)
+        precondition(moved.values["host"] == "new.example.test")
+        precondition(moved.values["password"] == latest.values["password"])
+        precondition(!lastReason.contains("原有凭据将用于更新后的上游"))
+        precondition(!lastReason.contains("new.example.test"))
+        latest = moved
+      }
+      if spec.id == "kafka" {
+        precondition(latest.summary.upstreamAuth == "SCRAM-SHA-256")
+        var brokerEdit = sample("kafka")
+        brokerEdit.version = latest.version
+        brokerEdit.values = ["brokers": "node1:9092"]
+        try run(brokerEdit)
+        let moved = try store.get(created.name)
+        precondition(moved.values["brokers"] == "node1:9092")
+        precondition(moved.values["username"] == "restricted")
+        precondition(moved.values["password"] == "sample-upstream")
+
+        var switchSASL = sample("kafka")
+        switchSASL.version = moved.version
+        switchSASL.values = ["mechanism": "PLAIN"]
+        try run(switchSASL)
+        let switched = try store.get(created.name)
+        precondition(switched.summary.upstreamAuth == "PLAIN")
+        precondition(switched.values["username"] == "restricted" && switched.values["password"] == "sample-upstream")
+
+        var badNone = sample("kafka")
+        badNone.version = switched.version
+        badNone.values = ["mechanism": "NONE", "password": "sample-password"]
+        rejected(badNone)
+        var badNoneUser = sample("kafka")
+        badNoneUser.version = switched.version
+        badNoneUser.values = ["mechanism": "NONE", "username": "restricted"]
+        rejected(badNoneUser)
+
+        var none = sample("kafka")
+        none.version = switched.version
+        none.values = ["mechanism": "NONE"]
+        try run(none)
+        let anon = try store.get(created.name)
+        precondition(anon.values["username"] == nil && anon.values["password"] == nil)
+        precondition(anon.summary.upstreamAuth == "NONE")
+
+        var backMissing = sample("kafka")
+        backMissing.version = anon.version
+        backMissing.values = ["mechanism": "PLAIN"]
+        rejected(backMissing)
+        backMissing.language = AppLanguage.english.rawValue
+        let errReply = service.response(to: backMissing, cli: true, pid: getpid())
+        precondition(
+          errReply.error != nil
+            && errReply.error?.range(of: #"\p{Han}"#, options: .regularExpression) == nil)
+        var backNoPass = sample("kafka")
+        backNoPass.version = anon.version
+        backNoPass.values = ["mechanism": "PLAIN", "username": "u2"]
+        rejected(backNoPass)
+
+        var back = sample("kafka")
+        back.version = anon.version
+        back.values = ["mechanism": "PLAIN", "username": "u2", "password": "p2"]
+        try run(back)
+        let plain = try store.get(created.name)
+        precondition(plain.summary.upstreamAuth == "PLAIN")
+        precondition(plain.values["username"] == "u2" && plain.values["password"] == "p2")
+        latest = plain
+      }
+      if spec.id == "ssh" {
+        var both = sample("ssh")
+        both.version = latest.version
+        both.values = ["private_key": "sample-key", "password": "still-password"]
+        rejected(both)
+
+        var toKey = sample("ssh")
+        toKey.version = latest.version
+        toKey.values = ["private_key": "sample-key", "passphrase": "sample-pass", "certificate": "sample-cert"]
+        try run(toKey)
+        let keySSH = try store.get(created.name)
+        precondition(keySSH.values["password"] == nil && keySSH.values["private_key"] == "sample-key")
+        precondition(keySSH.values["passphrase"] == "sample-pass" && keySSH.values["certificate"] == "sample-cert")
+        let sshSummary = String(decoding: try JSONEncoder().encode(keySSH.summary), as: UTF8.self)
+        for leaked in ["new.example.test", "tester", "sample-key", "sample-pass", "sample-cert"] {
+          precondition(!sshSummary.contains(leaked), "SSH Summary leaked \(leaked)")
+        }
+
+        var partialPassBad = sample("ssh")
+        partialPassBad.version = keySSH.version
+        partialPassBad.values = ["password": "new-pass", "passphrase": "still"]
+        rejected(partialPassBad)
+
+        var toPass = sample("ssh")
+        toPass.version = keySSH.version
+        toPass.values = ["password": "new-pass"]
+        try run(toPass)
+        let passSSH = try store.get(created.name)
+        precondition(passSSH.values["password"] == "new-pass")
+        precondition(passSSH.values["private_key"] == nil)
+        precondition(passSSH.values["passphrase"] == nil)
+        precondition(passSSH.values["certificate"] == nil)
+        latest = passSSH
+      }
       if spec.id == "trino" {
         precondition(local == [
           "host": "127.0.0.1", "port": "12345", "username": "local-id",
           "password": "local-secret", "session_token": "local-secret",
         ])
+        precondition(latest.summary.upstreamAuth == "PASSWORD")
         var changeAuth = sample("trino")
-        changeAuth.version = created.version
+        changeAuth.version = latest.version
         changeAuth.values = ["auth": "JWT"]
-        rejected(changeAuth)
+        try run(changeAuth)
+        let jwt = try store.get(created.name)
+        precondition(jwt.summary.upstreamAuth == "JWT" && jwt.values["password"] == latest.values["password"])
+
+        var badNone = sample("trino")
+        badNone.version = jwt.version
+        badNone.values = ["auth": "NONE", "password": "sample-password"]
+        rejected(badNone)
+
+        var none = sample("trino")
+        none.version = jwt.version
+        none.values = ["auth": "NONE"]
+        try run(none)
+        let anon = try store.get(created.name)
+        precondition(anon.summary.upstreamAuth == "NONE" && anon.values["password"] == nil)
+
+        var backMissing = sample("trino")
+        backMissing.version = anon.version
+        backMissing.values = ["auth": "JWT"]
+        rejected(backMissing)
+        backMissing.language = AppLanguage.english.rawValue
+        let errReply = service.response(to: backMissing, cli: true, pid: getpid())
+        precondition(
+          errReply.error != nil
+            && errReply.error?.range(of: #"\p{Han}"#, options: .regularExpression) == nil)
+
+        var back = sample("trino")
+        back.version = anon.version
+        back.values = ["auth": "JWT", "password": "sample-jwt"]
+        try run(back)
+        let restored = try store.get(created.name)
+        precondition(restored.summary.upstreamAuth == "JWT" && restored.values["password"] == "sample-jwt")
+
         var passwordless = sample("trino")
-        passwordless.version = created.version
+        passwordless.version = restored.version
         passwordless.access = "loopback"
         rejected(passwordless)
+        latest = restored
       }
       precondition(
         local.values.allSatisfy {
@@ -1122,21 +1350,32 @@ private final class PendingAuthentication: LAContext {
     }
     invalidFields("redis", ["db": "-1"])
     invalidFields("mysql", ["port": "65536"])
+    invalidFields("mysql", ["upstream_transport": "plaintext", "tls_server_name": "db.example.test"])
+    invalidFields("redis", ["upstream_transport": "plaintext", "tls_cert_sha256": String(repeating: "ab", count: 32)])
     invalidFields("kafka", ["mechanism": "NONE"])
+    invalidFields("trino", ["auth": "NONE"])
     invalidFields("kafka", ["brokers": "test:9093,TEST:9093"])
     invalidFields("kafka", ["brokers": "test:65536"])
     invalidFields("kafka", ["brokers": (1...33).map { "node\($0):1" }.joined(separator: ",")])
     invalidFields("aliyun-oss", ["endpoint": "example.com"])
-    invalidFields("s3", ["endpoint": "http://localhost:9000"])
+    invalidFields("aliyun-oss", ["endpoint": "http://oss-cn-hangzhou.aliyuncs.com"])
+    invalidFields("s3", ["endpoint": "http://localhost:65536"])
     invalidFields("s3", ["endpoint": "localhost:65536"])
     invalidFields("s3", ["token": "temporary"])
     invalidFields("s3", ["token": "temporary", "expires": "2000-01-01T00:00:00Z"])
     var object = sample("s3")
     object.version = try store.get("test/s3").version
-    object.values = ["endpoint": "localhost:9000"]
-    rejected(object)
+    object.values = ["endpoint": "http://localhost:9000"]
+    try run(object)
+    let httpS3 = try store.get("test/s3")
+    precondition(httpS3.values["endpoint"] == "http://localhost:9000")
+    precondition(httpS3.values["sk"] == "sample-upstream")
+    object.version = httpS3.version
     object.values = ["ak": "new-id"]
-    rejected(object)
+    try run(object)
+    let newAK = try store.get("test/s3")
+    precondition(newAK.values["ak"] == "new-id" && newAK.values["sk"] == "sample-upstream")
+    object.version = newAK.version
     object.values = [
       "token": "temporary",
       "expires": ISO8601DateFormatter().string(from: Date().addingTimeInterval(600)),
@@ -1234,11 +1473,23 @@ private final class PendingAuthentication: LAContext {
     rejected(cmd)
     rejected(Request(action: "start", access: "loopback", names: ["cache"], ttl: 300))
     precondition(lastReason.isEmpty, "invalid references or policy reached authorization")
+    // Legacy Summary JSON without localTLS and upstreamAuth must decode cleanly.
+    let legacySummary = try JSONDecoder().decode(
+      Summary.self,
+      from: Data(
+        #"{"name":"legacy","kind":"redis","fields":["host"],"port":16379,"access":"session","version":"v1"}"#
+          .utf8))
+    precondition(legacySummary.localTLS == nil && legacySummary.upstreamAuth == nil)
     let version = try store.get("cache").version
-    rejected(
+    try run(
       Request(
         action: "save", name: "cache", kind: "redis", version: version, values: ["host": "changed"],
         port: cachePort, access: "session"))
+    let movedCache = try store.get("cache")
+    precondition(movedCache.values["host"] == "changed" && movedCache.values["password"] == "private-password")
+    precondition(!lastReason.contains("private-password") && !lastReason.contains("private-host"))
+    precondition(!lastReason.contains("原有凭据将用于更新后的上游"))
+    let nextCacheVersion = movedCache.version
     try run(Request(action: "lock"))
     rejected(add)
     let status = try run(Request(action: "status"))
@@ -1247,7 +1498,7 @@ private final class PendingAuthentication: LAContext {
     rejected(Request(action: "unlock"))
     allowed = true
     try run(Request(action: "unlock"))
-    try run(Request(action: "remove", name: "cache", version: version))
+    try run(Request(action: "remove", name: "cache", version: nextCacheVersion))
     precondition(store.items["cache"] == nil)
     // Simulate a lock arriving while the system authentication dialog is outstanding.
     var interrupted: Service!

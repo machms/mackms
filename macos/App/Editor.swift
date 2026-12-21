@@ -147,6 +147,8 @@ struct ProxyDraft {
   var bucketMode: BucketMode
   var temporary: Bool
   var entries = [String: String]()
+  var cleared = Set<String>()
+  var touchedTransport = false
 
   init(_ item: EditItem) {
     self.item = item
@@ -169,12 +171,131 @@ struct ProxyDraft {
     return nil
   }
 
+  var supportsUpstreamTransport: Bool { proxySpecs[item.kind]?.supportsUpstreamTransport == true }
+
   func retained(_ key: String) -> Bool {
-    entries[key] == nil && item.original?.fields.contains(key) == true
+    entries[key] == nil && !cleared.contains(key) && item.original?.fields.contains(key) == true
+  }
+
+  var plaintextUpstream: Bool {
+    get {
+      if let mode = entries["upstream_transport"] { return mode == "plaintext" }
+      return item.original?.plaintextUpstream == true
+    }
+    set {
+      touchedTransport = true
+      if let old = item.original, old.plaintextUpstream == newValue {
+        entries["upstream_transport"] = nil
+      } else {
+        entries["upstream_transport"] = newValue ? "plaintext" : "tls"
+      }
+    }
+  }
+
+  var legacyLocalTLS: Bool {
+    item.original?.localTLS == nil && item.original?.fields.contains("local_tls") == true
+  }
+
+  var originalLocalTLS: String {
+    if legacyLocalTLS { return "keep" }
+    return item.original?.localTLS == true ? "enabled" : ""
+  }
+
+  var currentLocalTLS: String {
+    get {
+      if let value = entries["local_tls"] { return value == "enabled" ? "enabled" : "" }
+      return originalLocalTLS
+    }
+    set {
+      if item.original != nil && newValue == originalLocalTLS {
+        entries.removeValue(forKey: "local_tls")
+      } else {
+        entries["local_tls"] = newValue == "enabled" ? "enabled" : ""
+      }
+    }
+  }
+
+  var originalUpstreamAuth: String {
+    guard let old = item.original else { return "" }
+    if let auth = old.upstreamAuth { return auth }
+    return old.fields.contains("password") ? "" : "NONE"
+  }
+
+  var currentMechanism: String {
+    get { entries["mechanism"] ?? originalUpstreamAuth }
+    set {
+      if item.original != nil && newValue == originalUpstreamAuth {
+        entries.removeValue(forKey: "mechanism")
+      } else {
+        entries["mechanism"] = newValue
+      }
+    }
+  }
+
+  var currentTrinoAuth: String {
+    get { entries["auth"] ?? originalUpstreamAuth }
+    set {
+      if item.original != nil && newValue == originalUpstreamAuth {
+        entries.removeValue(forKey: "auth")
+      } else {
+        entries["auth"] = newValue
+      }
+    }
+  }
+
+  var kafkaNoAuth: Bool { item.kind == "kafka" && currentMechanism == "NONE" }
+  var trinoNoAuth: Bool { item.kind == "trino" && currentTrinoAuth == "NONE" }
+
+  func hiddenTLSField(_ key: String) -> Bool {
+    plaintextUpstream && (key == "tls_server_name" || key == "tls_cert_sha256")
+  }
+
+  func hiddenField(_ key: String) -> Bool {
+    hiddenTLSField(key)
+      || (kafkaNoAuth && (key == "username" || key == "password"))
+      || (trinoNoAuth && key == "password")
+  }
+
+  mutating func setInput(_ key: String, to value: String) {
+    cleared.remove(key)
+    if value.isEmpty {
+      entries.removeValue(forKey: key)
+    } else {
+      entries[key] = value
+    }
+    if item.original == nil && item.kind == "s3" && key == "endpoint" && !touchedTransport
+      && value.hasPrefix("http://")
+    {
+      entries["upstream_transport"] = "plaintext"
+    }
+  }
+
+  mutating func clear(_ key: String) {
+    entries.removeValue(forKey: key)
+    if item.original?.fields.contains(key) == true {
+      cleared.insert(key)
+    }
+  }
+
+  mutating func undoClear(_ key: String) {
+    cleared.remove(key)
+  }
+
+  func preset(for field: InputField) -> String {
+    if item.original == nil && item.kind == "trino" && field.key == "port" && plaintextUpstream {
+      return "8080"
+    }
+    return field.preset
   }
 
   func required(_ field: InputField) -> Bool {
-    field.required
+    if item.kind == "kafka" && !kafkaNoAuth && (field.key == "username" || field.key == "password") {
+      return true
+    }
+    if item.kind == "trino" && !trinoNoAuth && field.key == "password" {
+      return true
+    }
+    return field.required
       || (temporary && ["token", "expires"].contains(field.key))
       || (!field.requiredWith.isEmpty
         && (retained(field.requiredWith) || !(entries[field.requiredWith] ?? "").isEmpty))
@@ -190,15 +311,47 @@ struct ProxyDraft {
     guard spec.accessModes.contains(access) else {
       throw Failure(L("此代理不支持所选访问策略。", "This proxy does not support the selected access policy."))
     }
-    if let old = item.original, entries.isEmpty, old.access == access, old.port == Int(port),
+    if let old = item.original, entries.isEmpty, cleared.isEmpty, old.access == access,
+      old.port == Int(port),
       !spec.supportsBucketMode || (old.bucketMode ?? .alias) == bucketMode
     {
       throw Failure(L("配置没有变化。", "No changes to save."))
     }
     var changed = [String: String]()
-    for field in spec.fields where !retained(field.key) {
-      let typed = entries[field.key] ?? ""
-      let value = item.original == nil && typed.isEmpty ? field.preset : typed
+    for field in spec.fields {
+      if hiddenField(field.key) {
+        if item.original == nil || item.original?.fields.contains(field.key) == true
+          || entries[field.key] != nil
+        {
+          changed[field.key] = ""
+        }
+        continue
+      }
+      if field.key == "upstream_transport" {
+        if let mode = entries[field.key] {
+          changed[field.key] = mode
+        }
+        continue
+      }
+      if cleared.contains(field.key) {
+        changed[field.key] = ""
+        continue
+      }
+      if retained(field.key) { continue }
+      if item.original != nil && entries[field.key] == nil {
+        if required(field) {
+          throw Failure(L("请填写「\(field.label)」。", "Enter a value for “\(field.label)”."))
+        }
+        continue
+      }
+      var typed = entries[field.key] ?? ""
+      if field.key == "tls_server_name" || field.key == "tls_cert_sha256" {
+        typed = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        if typed.isEmpty && item.original != nil {
+          continue
+        }
+      }
+      let value = item.original == nil && typed.isEmpty ? preset(for: field) : typed
       if value.isEmpty {
         if required(field) {
           throw Failure(L("请填写「\(field.label)」。", "Enter a value for “\(field.label)”."))
@@ -207,6 +360,11 @@ struct ProxyDraft {
         try field.validate(value)
       }
       changed[field.key] = value
+    }
+    if let old = item.original, changed.isEmpty, old.access == access, old.port == Int(port),
+      !spec.supportsBucketMode || (old.bucketMode ?? .alias) == bucketMode
+    {
+      throw Failure(L("配置没有变化。", "No changes to save."))
     }
     return Request(
       action: "save", name: name, kind: item.kind, version: item.original?.version, values: changed,
@@ -292,30 +450,129 @@ struct Editor: View {
   @ViewBuilder private func input(_ field: InputField) -> some View {
     let key = field.key
     let label = field.label
-    let binding = Binding(get: { proxy.entries[key] ?? "" }, set: { proxy.entries[key] = $0 })
-    if proxy.retained(key) {
-      LabeledContent(label) {
-        Text(L("已配置", "Configured")).foregroundStyle(.secondary)
-        Button(L("替换", "Replace")) { proxy.entries[key] = "" }
+    let configured = item.original?.fields.contains(key) == true
+    let binding = Binding(get: { proxy.entries[key] ?? "" }, set: { proxy.setInput(key, to: $0) })
+    if key == "upstream_transport" {
+      Picker(L("上游传输", "Upstream Transport"), selection: $proxy.plaintextUpstream) {
+        Text(L("TLS（校验证书）", "TLS (verified)")).tag(false)
+        Text(L("明文", "Plaintext")).tag(true)
+      }.pickerStyle(.segmented)
+      if proxy.plaintextUpstream {
+        Text(L(
+          "上游连接不加密，凭据和数据可能泄露。仅在可信网络或加密隧道内使用。保存时将清除上游证书域名和指纹。",
+          "Credentials and data may be exposed. Use only on a trusted network or encrypted tunnel. Saving clears the upstream TLS name and fingerprint."
+        )).foregroundStyle(.orange)
+      } else {
+        Text(L(
+          "默认校验上游主机名。通过 IP 或隧道连接时可填写证书域名。自签证书可填写经核对的服务器证书指纹。",
+          "The host is verified by default. For an IP or tunnel, enter the certificate name. For a self-signed certificate, pin its verified fingerprint."
+        )).foregroundStyle(.secondary)
       }
-    } else if field.type == .select && !field.sensitive {
-      Picker(label, selection: binding) {
-        Text(proxy.required(field) ? L("请选择", "Select") : L("可选", "Optional")).tag("")
+    } else if key == "local_tls" {
+      Picker(label, selection: $proxy.currentLocalTLS) {
+        if proxy.legacyLocalTLS {
+          Text(L("已配置，保持不变", "Configured — keep")).tag("keep")
+        }
+        Text(L("仅明文（默认）", "Plaintext only (default)")).tag("")
+        Text(L("允许 TLS 和明文", "Allow TLS and plaintext")).tag("enabled")
+      }
+    } else if kind == "kafka" && key == "mechanism" {
+      Picker(label, selection: $proxy.currentMechanism) {
+        if item.original == nil || proxy.originalUpstreamAuth.isEmpty {
+          Text(
+            configured
+              ? L("已配置，保持不变", "Configured — keep")
+              : L("请选择", "Select")
+          ).tag("")
+        }
         ForEach(field.options, id: \.self) { Text($0).tag($0) }
       }
+      if proxy.kafkaNoAuth,
+        let oldFields = item.original?.fields,
+        oldFields.contains("username") || oldFields.contains("password")
+      {
+        Text(
+          L(
+            "保存时将清除已保存的用户名和密码。",
+            "Saving clears the saved username and password."
+          )
+        ).foregroundStyle(.orange)
+      }
+    } else if kind == "trino" && key == "auth" {
+      Picker(label, selection: $proxy.currentTrinoAuth) {
+        if item.original == nil || proxy.originalUpstreamAuth.isEmpty {
+          Text(
+            configured
+              ? L("已配置，保持不变", "Configured — keep")
+              : L("请选择", "Select")
+          ).tag("")
+        }
+        ForEach(field.options, id: \.self) { Text($0).tag($0) }
+      }
+      if proxy.trinoNoAuth, item.original?.fields.contains("password") == true {
+        Text(
+          L(
+            "保存时将清除已保存的密码或 JWT。",
+            "Saving clears the saved password or JWT."
+          )
+        ).foregroundStyle(.orange)
+      }
+    } else if proxy.cleared.contains(key) {
+      LabeledContent(label) {
+        Text(L("待清空", "Will be cleared")).foregroundStyle(.orange)
+        Button(L("撤销", "Undo")) {
+          proxy.undoClear(key)
+          problem = nil
+        }
+      }
+    } else if field.type == .select && !field.sensitive {
+      if configured && !proxy.required(field) {
+        LabeledContent(label) {
+          Picker(label, selection: binding) {
+            Text(L("已配置，保持不变", "Configured — keep")).tag("")
+            ForEach(field.options, id: \.self) { Text($0).tag($0) }
+          }.labelsHidden()
+          Button(L("清空", "Clear")) {
+            proxy.clear(key)
+            problem = nil
+          }.controlSize(.small)
+        }
+      } else {
+        Picker(label, selection: binding) {
+          Text(
+            configured
+              ? L("已配置，保持不变", "Configured — keep")
+              : (proxy.required(field) ? L("请选择", "Select") : L("可选", "Optional"))
+          ).tag("")
+          ForEach(field.options, id: \.self) { Text($0).tag($0) }
+        }
+      }
     } else {
+      let preset = proxy.preset(for: field)
       let prompt =
-        item.original == nil && !field.preset.isEmpty
-        ? L("留空使用 \(field.preset)", "Leave blank for \(field.preset)")
-        : (proxy.required(field) ? L("必填", "Required") : L("可选", "Optional"))
-      if field.sensitive {
+        configured && proxy.entries[key] == nil
+        ? L("已配置，留空保留", "Configured — leave blank to keep")
+        : (item.original == nil && !preset.isEmpty
+          ? L("留空使用 \(preset)", "Leave blank for \(preset)")
+          : (kind == "redis" && key == "username"
+            ? L("留空使用默认用户", "Leave blank for the default user")
+            : (proxy.required(field) ? L("必填", "Required") : L("可选", "Optional"))))
+      if configured && !proxy.required(field) {
+        LabeledContent(label) {
+          if field.sensitive {
+            SecureField(label, text: binding, prompt: Text(prompt)).labelsHidden()
+          } else {
+            TextField(label, text: binding, prompt: Text(prompt)).labelsHidden()
+          }
+          Button(L("清空", "Clear")) {
+            proxy.clear(key)
+            problem = nil
+          }.controlSize(.small)
+        }
+      } else if field.sensitive {
         SecureField(label, text: binding, prompt: Text(prompt))
       } else {
-        TextField(
-          label, text: binding,
-          prompt: Text(
-            kind == "redis" && key == "username" ? L("留空使用默认用户", "Leave blank for the default user") : prompt)
-        )
+        TextField(label, text: binding, prompt: Text(prompt))
       }
     }
   }
@@ -328,6 +585,8 @@ struct Editor: View {
   }
   private func clearValues() {
     proxy.entries.removeAll()
+    proxy.cleared.removeAll()
+    proxy.touchedTransport = false
     secret = SecretDraft(nil)
     newSecret = NewSecretDraft()
   }
@@ -367,6 +626,8 @@ struct Editor: View {
         if let back {
           Button(L("更换协议", "Change Protocol")) {
             proxy.entries.removeAll()
+            proxy.cleared.removeAll()
+            proxy.touchedTransport = false
             back()
           }.disabled(saving)
         }
@@ -387,6 +648,9 @@ struct Editor: View {
             TextField(L("本地端口", "Local Port"), text: $proxy.port)
             if let issue = proxy.portIssue(model.profiles) {
               Text(issue).foregroundStyle(.red)
+            }
+            if let localTLS = spec?.fields.first(where: { $0.key == "local_tls" }) {
+              input(localTLS)
             }
             if let spec, spec.accessModes.count > 1 {
               Picker(L("访问策略", "Access Policy"), selection: $proxy.access) {
@@ -434,8 +698,8 @@ struct Editor: View {
             if item.original != nil {
               Text(
                 L(
-                  "更改上游地址、账号或认证方式时，需重新填写所有已配置字段。保存会断开现有连接。",
-                  "Re-enter all upstream fields when changing the address, account or authentication. Saving disconnects clients."
+                  "只需修改变更项，未改动的配置和凭据将自动保留。保存会断开现有连接。",
+                  "Only enter fields you want to change. Unmodified settings and credentials are kept. Saving disconnects clients."
                 )
               ).foregroundStyle(.secondary)
             }
@@ -453,13 +717,20 @@ struct Editor: View {
               Label(L("添加字段", "Add Field"), systemImage: "plus")
             }
           } else {
+            if let transport = spec?.fields.first(where: { $0.key == "upstream_transport" }) {
+              input(transport)
+            }
             ForEach(spec?.fields ?? [], id: \.key) { field in
               if field.key == "token" {
                 Toggle(L("临时凭据", "Temporary Credentials"), isOn: $proxy.temporary).onChange(of: proxy.temporary) { on in
-                  for key in ["token", "expires"] { proxy.entries[key] = on ? nil : "" }
+                  for key in ["token", "expires"] {
+                    proxy.cleared.remove(key)
+                    proxy.entries[key] = on ? nil : ""
+                  }
                 }
               }
-              if proxy.temporary || !["expires", "token"].contains(field.key) {
+              if field.key != "local_tls" && field.key != "upstream_transport" && !proxy.hiddenField(field.key)
+                && (proxy.temporary || !["expires", "token"].contains(field.key)) {
                 input(field)
               }
             }

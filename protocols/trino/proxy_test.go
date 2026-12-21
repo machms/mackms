@@ -2,7 +2,9 @@ package trino
 
 import (
 	"compress/gzip"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -465,4 +467,219 @@ func TestRefuseUnexpectedLinks(t *testing.T) {
 			}
 		})
 	}
+}
+
+func startCustomProxy(t *testing.T, plaintext bool, extra map[string]string, trustCoordinator bool, pinCert bool, handler http.HandlerFunc) *fixture {
+	t.Helper()
+	f := &fixture{}
+	wrap := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.hits.Add(1)
+		if plaintext && r.TLS != nil {
+			t.Error("expected a plaintext HTTP request")
+		}
+		if !plaintext && r.TLS == nil {
+			t.Error("expected a TLS request")
+		}
+		if r.Header.Get("X-KMS-Session") != "" || r.Header.Get("X-Trino-Query-Data-Encoding") != "" {
+			t.Error("expected no local credentials or spooling negotiation")
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		handler(w, r)
+	})
+	var upstream *httptest.Server
+	if plaintext {
+		upstream = httptest.NewServer(wrap)
+	} else {
+		upstream = httptest.NewTLSServer(wrap)
+	}
+	t.Cleanup(upstream.Close)
+	host, port, err := net.SplitHostPort(upstream.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.base = "http://" + listener.Addr().String()
+	localPort := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+
+	values := map[string]string{
+		"host": host, "port": port, "auth": "PASSWORD", "username": "analyst", "password": "upstream-secret",
+		"catalog": "hive", "schema": "sales",
+	}
+	if plaintext {
+		values["upstream_transport"] = "plaintext"
+	}
+	if pinCert && upstream.Certificate() != nil {
+		sum := sha256.Sum256(upstream.Certificate().Raw)
+		values["tls_cert_sha256"] = hex.EncodeToString(sum[:])
+	}
+	for k, v := range extra {
+		if v == "" {
+			delete(values, k)
+		} else {
+			values[k] = v
+		}
+	}
+	cfg := core.Profile{Kind: "trino", Access: "session", Port: localPort, Values: values}
+	f.r, err = core.Open(cfg, func(r *core.Runtime, l net.Listener) error {
+		r.Roots = x509.NewCertPool()
+		if trustCoordinator && upstream.Certificate() != nil {
+			r.Roots.AddCert(upstream.Certificate())
+		}
+		return Start(r, l)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(f.r.Close)
+	if !f.r.Grant(core.Grant{ID: "fixed-id", Username: "local", Secret: "local-pass"}) {
+		t.Fatal("register test grant")
+	}
+	return f
+}
+
+func TestTrinoPlaintextAndNoAuth(t *testing.T) {
+	const queued = "/v1/statement/queued/demo/upstream-slug/0"
+	login := basic("local", "local-pass")
+
+	t.Run("plaintext-no-auth-pagination", func(t *testing.T) {
+		f := startCustomProxy(t, true, map[string]string{"auth": "NONE", "password": ""}, false, false, func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Trino-User") != "analyst" || r.Header.Get("Authorization") != "" {
+				t.Errorf("unexpected upstream auth headers: user=%q auth=%q", r.Header.Get("X-Trino-User"), r.Header.Get("Authorization"))
+			}
+			switch r.Method + " " + r.RequestURI {
+			case "POST /v1/statement":
+				fmt.Fprintf(w, `{"id":"demo","nextUri":"http://%s%s"}`, r.Host, queued)
+			case "GET " + queued:
+				fmt.Fprintf(w, `{"id":"demo","nextUri":"http://%s%s","data":[[1]]}`, r.Host, pagePath)
+			case "GET " + pagePath:
+				fmt.Fprint(w, `{"id":"demo","data":[[42]],"stats":{"state":"FINISHED"}}`)
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.RequestURI)
+			}
+		})
+		firstNext, _ := f.do(t, "POST", statement, login).links(t)
+		secondNext, _ := f.do(t, "GET", firstNext, login).links(t)
+		last := f.do(t, "GET", secondNext, login)
+		if last.status != 200 || !strings.Contains(last.body, `[[42]]`) || !strings.Contains(last.body, `"FINISHED"`) {
+			t.Fatalf("unexpected final page: %+v", last)
+		}
+		if f.hits.Load() != 3 {
+			t.Fatalf("got %d upstream hits, want 3", f.hits.Load())
+		}
+	})
+
+	t.Run("plaintext-rejects-https-nextUri", func(t *testing.T) {
+		f := startCustomProxy(t, true, map[string]string{"auth": "NONE", "password": ""}, false, false, func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"id":"demo","nextUri":"https://%s%s"}`, r.Host, pagePath)
+		})
+		out := f.do(t, "POST", statement, login)
+		out.rejected(t)
+		if out.header.Get("X-KMS-Error") != "42004" || f.hits.Load() != 1 {
+			t.Fatalf("expected 42004 for https nextUri on plaintext profile: %+v hits=%d", out, f.hits.Load())
+		}
+	})
+
+	t.Run("tls-rejects-http-nextUri", func(t *testing.T) {
+		f := startCustomProxy(t, false, map[string]string{"auth": "NONE", "password": ""}, true, false, func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"id":"demo","nextUri":"http://%s%s"}`, r.Host, pagePath)
+		})
+		out := f.do(t, "POST", statement, login)
+		out.rejected(t)
+		if out.header.Get("X-KMS-Error") != "42004" || f.hits.Load() != 1 {
+			t.Fatalf("expected 42004 for http nextUri on TLS profile: %+v hits=%d", out, f.hits.Load())
+		}
+	})
+
+	t.Run("start-auth-validation", func(t *testing.T) {
+		l, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		for _, tc := range []struct {
+			name   string
+			values map[string]string
+		}{
+			{"invalid-auth", map[string]string{"host": "127.0.0.1", "port": "8443", "auth": "BASIC", "username": "analyst", "password": "secret"}},
+			{"none-with-password", map[string]string{"host": "127.0.0.1", "port": "8443", "auth": "NONE", "username": "analyst", "password": "secret"}},
+			{"password-missing", map[string]string{"host": "127.0.0.1", "port": "8443", "auth": "PASSWORD", "username": "analyst"}},
+			{"jwt-missing", map[string]string{"host": "127.0.0.1", "port": "8443", "auth": "JWT", "username": "analyst"}},
+			{"jwt-non-ascii", map[string]string{"host": "127.0.0.1", "port": "8443", "auth": "JWT", "username": "analyst", "password": "bad token"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r := core.New(core.Profile{Kind: "trino", Access: "session", Values: tc.values})
+				defer r.Close()
+				if err := start(r, l, nil); err == nil {
+					t.Fatalf("expected start error for %s", tc.name)
+				}
+			})
+		}
+	})
+}
+
+func TestTrinoCustomTLSAndErrorMessage(t *testing.T) {
+	login := basic("local", "local-pass")
+
+	t.Run("untrusted-cert-error-message", func(t *testing.T) {
+		f := startCustomProxy(t, false, nil, false, false, func(http.ResponseWriter, *http.Request) {
+			t.Error("untrusted coordinator received request")
+		})
+		out := f.do(t, "POST", statement, login)
+		out.rejected(t)
+		if out.header.Get("X-KMS-Error") != "42003" ||
+			!strings.Contains(out.body, "upstream TLS certificate verification failed (unknown authority)") ||
+			f.hits.Load() != 0 {
+			t.Fatalf("expected 42003 with unknown authority message, got: %+v", out)
+		}
+	})
+
+	t.Run("pinned-cert-sha256", func(t *testing.T) {
+		f := startCustomProxy(t, false, nil, false, true, func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `{"id":"demo","data":[[42]],"stats":{"state":"FINISHED"}}`)
+		})
+		out := f.do(t, "POST", statement, login)
+		if out.status != 200 || !strings.Contains(out.body, `[[42]]`) || f.hits.Load() != 1 {
+			t.Fatalf("pinned cert query failed: %+v", out)
+		}
+	})
+
+	t.Run("tls-server-name-mismatch", func(t *testing.T) {
+		f := startCustomProxy(t, false, map[string]string{"tls_server_name": "wrong.example.test"}, true, false, func(http.ResponseWriter, *http.Request) {
+			t.Error("mismatched server name received request")
+		})
+		out := f.do(t, "POST", statement, login)
+		out.rejected(t)
+		if out.header.Get("X-KMS-Error") != "42003" ||
+			!strings.Contains(out.body, "upstream TLS certificate verification failed (hostname mismatch)") ||
+			f.hits.Load() != 0 {
+			t.Fatalf("expected 42003 hostname mismatch, got: %+v", out)
+		}
+	})
+
+	t.Run("statementPath-default-port-normalization", func(t *testing.T) {
+		got, err := statementPath("http://trino.example/v1/statement/queued/id/s/0", "http", "trino.example:80", "id", nextPath)
+		if err != nil || got != "/v1/statement/queued/id/s/0" {
+			t.Fatalf("http default port failed: got=%q err=%v", got, err)
+		}
+		got, err = statementPath("https://trino.example/v1/statement/queued/id/s/0", "https", "trino.example:443", "id", nextPath)
+		if err != nil || got != "/v1/statement/queued/id/s/0" {
+			t.Fatalf("https default port failed: got=%q err=%v", got, err)
+		}
+		if _, err := statementPath("http://trino.example/v1/statement/queued/id/s/0", "http", "trino.example:443", "id", nextPath); err == nil {
+			t.Fatal("http default port unexpectedly matched :443")
+		}
+		if _, err := statementPath("https://trino.example/v1/statement/queued/id/s/0", "https", "trino.example:80", "id", nextPath); err == nil {
+			t.Fatal("https default port unexpectedly matched :80")
+		}
+		if _, err := statementPath("https://trino.example/v1/statement/queued/id/s/0", "http", "trino.example:443", "id", nextPath); err == nil {
+			t.Fatal("https URL unexpectedly accepted on http scheme")
+		}
+		if _, err := statementPath("http://trino.example/v1/statement/queued/id/s/0", "https", "trino.example:80", "id", nextPath); err == nil {
+			t.Fatal("http URL unexpectedly accepted on https scheme")
+		}
+	})
 }

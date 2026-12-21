@@ -1,4 +1,4 @@
-package mysql
+package core
 
 import (
 	"crypto/ecdsa"
@@ -11,7 +11,12 @@ import (
 	"time"
 )
 
-func loopbackTLS() (*tls.Config, error) {
+// LoopbackTLS creates one temporary certificate per listener, independently
+// of the transport and trust settings used to reach the upstream.
+func (r *Runtime) LoopbackTLS() (*tls.Config, error) {
+	if r.Config.Values["local_tls"] != "enabled" {
+		return nil, nil
+	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err

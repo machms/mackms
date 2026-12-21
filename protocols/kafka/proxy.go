@@ -372,24 +372,39 @@ func negotiate(versions []kmsg.ApiVersionsResponseApiKey, session bool) ([]kmsg.
 	allow := map[int16]kmsg.ApiVersionsResponseApiKey{}
 	for _, api := range versions {
 		high, ok := supported[api.ApiKey]
-		if !ok || !session && (api.ApiKey == 17 || api.ApiKey == 36) {
+		if !ok || api.ApiKey == 17 || api.ApiKey == 36 {
 			continue
 		}
 		api.MaxVersion = min(high, api.MaxVersion)
-		if api.ApiKey == 17 {
-			api.MinVersion = max(1, api.MinVersion)
-		}
 		if api.MinVersion < 0 || api.MinVersion > api.MaxVersion {
 			continue
 		}
 		offered = append(offered, api)
 		allow[api.ApiKey] = api
 	}
+	if session {
+		// Local SCRAM-SHA-256 terminates on the proxy even when upstream is PLAINTEXT without SASL.
+		offered = append(offered,
+			kmsg.ApiVersionsResponseApiKey{ApiKey: 17, MinVersion: 1, MaxVersion: 1},
+			kmsg.ApiVersionsResponseApiKey{ApiKey: 36, MinVersion: 0, MaxVersion: 1},
+		)
+	}
 	return offered, allow
 }
 
 func handle(w *core.Runtime, c net.Conn, address string, ports brokerSet) {
-	up, err := w.DialTLS(c, address)
+	var up net.Conn
+	var err error
+	if w.PlaintextUpstream() {
+		up, err = core.UpstreamDialer(c)(w.Sessions.Context(c), "tcp", address)
+		if err != nil {
+			w.Trace(c).TransportError("upstream.dial_failed", err)
+		} else {
+			w.Trace(c).Log("upstream.plaintext_connected")
+		}
+	} else {
+		up, err = w.DialTLS(c, address)
+	}
 	if err != nil {
 		return
 	}
@@ -405,7 +420,7 @@ func handle(w *core.Runtime, c net.Conn, address string, ports brokerSet) {
 		w.Trace(c).Log("kafka.local_auth_failed")
 		return
 	}
-	if remoteAuth(up, w.Config.Values) != nil {
+	if w.Config.Values["mechanism"] != "NONE" && remoteAuth(up, w.Config.Values) != nil {
 		w.Trace(c).Log("kafka.upstream_auth_failed")
 		return
 	}

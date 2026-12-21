@@ -1,13 +1,13 @@
 # 用 Python 连接 Trino
 
-Python 连接本机的 `http://127.0.0.1:18082`。MacKMS 验证本地凭据，通过 HTTPS 连接指定的 Coordinator，并用上游用户名和密码或 JWT 进行认证。Python 进程只持有本地凭据。
+Python 连接本机的 `http://127.0.0.1:18082`。MacKMS 验证本地凭据，默认通过 HTTPS（也可按需指定证书域名、指纹固定或显式明文 HTTP）连接指定的 Coordinator，并用上游用户名搭配密码、JWT 或无密码（`NONE`）进行认证。Python 进程只持有本地凭据。
 
 ## 新增代理
 
 1. 在「代理配置 → 新增代理 → Trino」填写别名，例如 `dev-trino`。本地端口默认 `18082`。
-2. 上游主机填写证书对应的域名或 IPv4 地址，例如 `trino.example.com`。端口单独填写，默认 `8443`。Coordinator 的证书必须受本机信任。
-3. 填写上游用户名。新增表单默认选择 `PASSWORD`，请填写上游密码。使用 JWT 时，改选 `JWT` 并输入令牌内容，省略 `Bearer ` 前缀。可选填 Catalog 和 Schema，客户端显式指定的值优先。
-4. 保存后，在下方两种方式中选择一种。也可以用 `mkms proxy add dev-trino --type trino --port 18082` 创建配置。
+2. 上游主机填写域名或 IPv4 地址，例如 `trino.example.com`。端口单独填写，默认 `8443`。上游默认使用 HTTPS 并校验服务器证书；使用私有证书或 IP/别名连接时，可填写「上游证书域名」`tls_server_name` 或固定服务器证书 SHA-256 指纹 `tls_cert_sha256`（详见[上游传输与 TLS 设置](user-guide.md#上游传输与-tls-设置)）。仅当 Coordinator 明确使用明文且网络可信时，才将 `upstream_transport` 设为 `plaintext`（`http://`）。TLS 握手失败不会自动降级为明文。
+3. 填写上游用户名。新增表单默认选择 `PASSWORD`，请填写上游密码。使用 JWT 时，改选 `JWT` 并输入令牌内容，省略 `Bearer ` 前缀。Coordinator 无需上游密码时，可选择 `NONE`（仅发送 `X-Trino-User` 请求头，不发送 `Authorization`）。可选填 Catalog 和 Schema，客户端显式指定的值优先。
+4. 保存后，在下方两种方式中选择一种。也可以用 `mkms proxy add dev-trino --type trino --port 18082` 创建配置。编辑已有代理时支持局部更新：未修改字段留空会自动保留；将 `auth` 改为 `NONE` 会自动清理已存密码或 JWT，将 `upstream_transport` 改为 `plaintext` 会自动清理证书域名和指纹。
 
 保存失败时，可在原表单中修正后重试。取消后再次新增会清空上次输入。如果应用提示后台版本不一致，请先[更新后台服务](../README.md#更新应用和后台服务)。
 
@@ -43,7 +43,7 @@ with connect(
     print(cursor.fetchall())
 ```
 
-`allow_insecure_auth=True` 用于客户端到本机代理的 HTTP Basic 认证，只在连接本机时启用。上游仍校验 TLS 证书。驱动要求启用本地 TLS 时，请改用支持本机 HTTP 的客户端。
+`allow_insecure_auth=True` 用于客户端到本机代理的 HTTP Basic 认证，只在连接本机时启用。上游默认校验 TLS 证书（除非显式选择明文 HTTP）。驱动要求启用本地 TLS 时，请改用支持本机 HTTP 的客户端。
 
 ## 方式二　临时会话令牌
 
@@ -83,7 +83,7 @@ mkms run \
 
 - 代理使用 [Trino Direct 协议](https://trino.io/docs/current/develop/client-protocol.html)。客户端可照常调用 `fetchone()`、`fetchmany()`、`fetchall()` 和 `cancel()`。
 - 代理只替换响应顶层的 `nextUri` 和 `partialCancelUri`。本地链接仅对当前授权有效，保留原查询串。不要手工拼接地址或将分页链接复制到其他会话。SQL、结果行和同名业务字段保持原样。`infoUri` 仍是上游提供的查询详情链接，可能显示集群地址。
-- 代理仅接受配置的 HTTPS 主机和端口返回的标准排队、执行与部分取消地址。如果 Coordinator 位于反向代理之后，请确保它返回的地址与配置的外部 HTTPS 地址一致。跨域链接、HTTP 降级、重定向和查询 ID 变化都会被拒绝。
+- 代理仅接受与当前配置协议（默认 HTTPS，显式明文时为 HTTP）、主机和端口一致的标准排队、执行与部分取消地址。如果 Coordinator 位于反向代理之后，请确保它返回的地址与配置的协议和外部地址一致。跨域链接、协议不匹配（含 HTTPS 配置下的 HTTP 降级）、重定向和查询 ID 变化都会被拒绝。
 - 完成、取消、授权撤销或本地链接闲置 15 分钟后，旧链接失效。上游可能更早结束闲置查询。端口只提供查询协议，不代理 Web UI、管理接口或对象存储下载。
 - 每页解压后最多 16 MiB，整个查询可以有多页。代理不协商 Spooling。若执行写入语句时发生网络或响应处理错误，请先检查上游执行状态，避免重复提交。
 
@@ -91,7 +91,7 @@ mkms run \
 
 在「正在运行」里点击代理右侧的终端图标，打开「调试日志」。开关只对当前实例生效，覆盖它的全部会话。可以清空、跟随最新日志或暂停跟随以便选中文本。
 
-- **连接与转发**　按连接编号查看认证、转发、上游 HTTP 状态、耗时、每页解压后的字节数及是否还有下一页。网络错误只显示类别，例如 `dns`、`tls_certificate` 和 `timeout`。分页地址和请求头不会写入日志。
+- **连接与转发**　按连接编号查看认证、转发、上游 HTTP 状态、耗时、每页解压后的字节数及是否还有下一页。网络错误只显示类别，例如 `dns`、`tls_certificate` 和 `timeout`。上游 TLS 证书校验或记录解析失败时，本地错误码 `42003` 也会直接返回对应失败分类（如 `hostname mismatch`、`unknown authority`、`fingerprint mismatch` 或提示检查 `upstream_transport` 与端口）。分页地址和请求头不会写入日志。
 - **含 SQL 和结果**　需再次确认并通过系统认证。显示 SQL 前 4096 字节。每页最多展示 512 字节的结果、更新数、状态或错误消息。过大的错误对象会省略，`truncated=true` 表示片段被截断。长度以 UTF-8 字节计，日志里的换行等字符会转义。
 - **关闭**　立即停止记录并清空缓存。点「完成」关闭窗口会继续记录。切换级别、锁屏、熄屏或停止代理也会清空日志，锁屏和熄屏同时关闭调试。解锁后如需继续排查，请手动开启。
 

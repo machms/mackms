@@ -107,6 +107,246 @@ import SwiftUI
     // Discard the failed draft, switch protocols, then reuse the same alias.
     draft = ProxyDraft(EditItem(original: nil, kind: "redis"))
     precondition(draft.entries.isEmpty)
+    precondition(!ProxyDraft(EditItem(original: nil, kind: "ssh")).supportsUpstreamTransport)
+    precondition(!ProxyDraft(EditItem(original: nil, kind: "aliyun-oss")).supportsUpstreamTransport)
+    let fingerprint = String(repeating: "ab", count: 32)
+    for kind in ["mysql", "redis", "kafka", "trino", "s3"] {
+      draft = ProxyDraft(EditItem(original: nil, kind: kind))
+      precondition(draft.supportsUpstreamTransport)
+      switch kind {
+      case "mysql", "redis":
+        draft.entries = [
+          "host": "db.example.test", "username": "sample", "password": "fixture",
+          "tls_server_name": "  db.example.test  ", "tls_cert_sha256": "  \(fingerprint)  ",
+          "local_tls": "enabled",
+        ]
+      case "kafka":
+        draft.entries = [
+          "brokers": "broker.example.test:9092", "mechanism": "PLAIN",
+          "username": "sample", "password": "fixture",
+          "tls_server_name": "  broker.example.test  ", "tls_cert_sha256": "  \(fingerprint)  ",
+        ]
+      case "trino":
+        draft.entries = [
+          "host": "trino.example.test", "username": "sample",
+          "auth": "PASSWORD", "password": "fixture",
+          "tls_server_name": "  trino.example.test  ", "tls_cert_sha256": "  \(fingerprint)  ",
+        ]
+      case "s3":
+        draft.entries = [
+          "endpoint": "objects.example.test:9000", "region": "us-east-1",
+          "bucket": "sample-bucket", "ak": "example-ak", "sk": "example-sk",
+          "tls_server_name": "  objects.example.test  ", "tls_cert_sha256": "  \(fingerprint)  ",
+        ]
+      default: preconditionFailure("unexpected protocol \(kind)")
+      }
+      precondition(!draft.plaintextUpstream && !draft.hiddenTLSField("tls_server_name"))
+      let trimmed = try draft.request(name: name, profiles: [])
+      precondition(trimmed.values?["tls_server_name"]?.hasPrefix(" ") == false)
+      precondition(trimmed.values?["tls_server_name"]?.hasSuffix(" ") == false)
+      precondition(trimmed.values?["tls_cert_sha256"] == fingerprint)
+      draft.plaintextUpstream = true
+      precondition(draft.hiddenTLSField("tls_server_name") && draft.hiddenTLSField("tls_cert_sha256"))
+      let clear = try draft.request(name: name, profiles: [])
+      precondition(clear.values?["tls_server_name"] == "" && clear.values?["tls_cert_sha256"] == "")
+      precondition(clear.values?["upstream_transport"] == "plaintext")
+      if kind == "mysql" || kind == "redis" {
+        precondition(clear.values?["local_tls"] == "enabled")
+      }
+      let saved = Profile(name: name, kind: kind, values: clear.values!.filter { !$0.value.isEmpty },
+                          port: clear.port, access: "session").summary
+      draft = ProxyDraft(EditItem(original: saved, kind: kind))
+      precondition(draft.plaintextUpstream && draft.hiddenTLSField("tls_cert_sha256"))
+      draft.plaintextUpstream = false
+      let secured = try draft.request(name: name, profiles: [])
+      precondition(secured.values?["upstream_transport"] == "tls")
+    }
+    // Partial edit: clear/undo optional field and host-only edit omits untouched fields.
+    let mysqlSaved = Profile(
+      name: name, kind: "mysql",
+      values: ["host": "old.example.test", "port": "3306", "username": "sample",
+               "password": "pw", "database": "sales", "local_tls": "enabled"],
+      port: 13306, access: "session").summary
+    draft = ProxyDraft(EditItem(original: mysqlSaved, kind: "mysql"))
+    precondition(draft.currentLocalTLS == "enabled")
+    draft.currentLocalTLS = ""
+    let mysqlLocalOff = try draft.request(name: name, profiles: [mysqlSaved])
+    precondition(mysqlLocalOff.values == ["local_tls": ""])
+    draft.currentLocalTLS = "enabled"
+    precondition(draft.entries.isEmpty)
+    draft.clear("database")
+    precondition(draft.cleared.contains("database") && !draft.retained("database"))
+    let mysqlCleared = try draft.request(name: name, profiles: [mysqlSaved])
+    precondition(mysqlCleared.values == ["database": ""])
+    draft.undoClear("database")
+    precondition(!draft.cleared.contains("database") && draft.retained("database"))
+    try checkIssue(language == .chinese ? "没有变化" : "No changes", profiles: [mysqlSaved])
+    draft.setInput("database", to: "other")
+    precondition(draft.entries["database"] == "other")
+    draft.setInput("database", to: "")
+    precondition(draft.entries["database"] == nil && draft.retained("database"))
+    draft.setInput("host", to: "new.example.test")
+    let mysqlHostOnly = try draft.request(name: name, profiles: [mysqlSaved])
+    precondition(mysqlHostOnly.values == ["host": "new.example.test"])
+    // Typing then clearing or whitespace-only on unconfigured optional fields keeps no-changes guard.
+    let mysqlMinimal = Profile(
+      name: name, kind: "mysql",
+      values: ["host": "old.example.test", "port": "3306", "username": "sample", "password": "pw"],
+      port: 13306, access: "session").summary
+    draft = ProxyDraft(EditItem(original: mysqlMinimal, kind: "mysql"))
+    draft.setInput("database", to: "temp")
+    draft.setInput("database", to: "")
+    precondition(draft.entries["database"] == nil)
+    try checkIssue(language == .chinese ? "没有变化" : "No changes", profiles: [mysqlMinimal])
+    draft.setInput("tls_server_name", to: "   ")
+    try checkIssue(language == .chinese ? "没有变化" : "No changes", profiles: [mysqlMinimal])
+    draft.setInput("host", to: "next.example.test")
+    let mysqlNextHostOnly = try draft.request(name: name, profiles: [mysqlMinimal])
+    precondition(mysqlNextHostOnly.values == ["host": "next.example.test"])
+    // Legacy Keychain Summary with local_tls in fields but nil localTLS must preserve or explicitly change.
+    for kind in ["mysql", "redis"] {
+      let legacyLocalPort = kind == "mysql" ? 13306 : 16379
+      let legacySummary = Summary(
+        name: name, kind: kind,
+        fields: ["host", "port", "username", "password", "local_tls"],
+        port: legacyLocalPort, access: "session", version: "legacy-v1", localTLS: nil)
+      draft = ProxyDraft(EditItem(original: legacySummary, kind: kind))
+      precondition(draft.legacyLocalTLS && draft.currentLocalTLS == "keep")
+      try checkIssue(language == .chinese ? "没有变化" : "No changes", profiles: [legacySummary])
+      draft.currentLocalTLS = ""
+      let disableLegacy = try draft.request(name: name, profiles: [legacySummary])
+      precondition(disableLegacy.values == ["local_tls": ""])
+      draft.currentLocalTLS = "enabled"
+      let enableLegacy = try draft.request(name: name, profiles: [legacySummary])
+      precondition(enableLegacy.values == ["local_tls": "enabled"])
+      draft.currentLocalTLS = "keep"
+      precondition(draft.entries["local_tls"] == nil)
+      try checkIssue(language == .chinese ? "没有变化" : "No changes", profiles: [legacySummary])
+    }
+    let redisPlainSaved = Profile(
+      name: name, kind: "redis",
+      values: ["host": "old.example.test", "port": "6379", "password": "pw",
+               "upstream_transport": "plaintext"],
+      port: 16379, access: "session").summary
+    draft = ProxyDraft(EditItem(original: redisPlainSaved, kind: "redis"))
+    precondition(draft.currentLocalTLS == "" && draft.plaintextUpstream)
+    draft.setInput("host", to: "new.example.test")
+    let redisHostOnly = try draft.request(name: name, profiles: [redisPlainSaved])
+    precondition(redisHostOnly.values == ["host": "new.example.test"])
+    draft.currentLocalTLS = "enabled"
+    let redisHostAndTLS = try draft.request(name: name, profiles: [redisPlainSaved])
+    precondition(redisHostAndTLS.values == ["host": "new.example.test", "local_tls": "enabled"])
+    let redisTLSSaved = Profile(
+      name: name, kind: "redis",
+      values: ["host": "old.example.test", "port": "6379", "password": "pw",
+               "tls_server_name": "old.example.test", "tls_cert_sha256": fingerprint],
+      port: 16379, access: "session").summary
+    draft = ProxyDraft(EditItem(original: redisTLSSaved, kind: "redis"))
+    draft.setInput("tls_server_name", to: "   ")
+    draft.setInput("tls_cert_sha256", to: "   ")
+    try checkIssue(language == .chinese ? "没有变化" : "No changes", profiles: [redisTLSSaved])
+    draft.setInput("host", to: "new.example.test")
+    let redisKeepTLS = try draft.request(name: name, profiles: [redisTLSSaved])
+    precondition(redisKeepTLS.values == ["host": "new.example.test"])
+    // Kafka mechanism switching & legacy summary fallback.
+    let kafkaPlain = Profile(
+      name: name, kind: "kafka",
+      values: ["brokers": "b:9092", "mechanism": "PLAIN", "username": "u", "password": "p"],
+      port: 19092, access: "session").summary
+    draft = ProxyDraft(EditItem(original: kafkaPlain, kind: "kafka"))
+    precondition(draft.currentMechanism == "PLAIN" && !draft.kafkaNoAuth)
+    draft.currentMechanism = "NONE"
+    precondition(draft.kafkaNoAuth && draft.hiddenField("username") && draft.hiddenField("password"))
+    let kafkaToNone = try draft.request(name: name, profiles: [kafkaPlain])
+    precondition(kafkaToNone.values == ["mechanism": "NONE", "username": "", "password": ""])
+    let kafkaNone = Profile(
+      name: name, kind: "kafka",
+      values: ["brokers": "b:9092", "mechanism": "NONE"],
+      port: 19092, access: "session").summary
+    draft = ProxyDraft(EditItem(original: kafkaNone, kind: "kafka"))
+    precondition(draft.currentMechanism == "NONE" && draft.kafkaNoAuth)
+    precondition(draft.hiddenField("username") && draft.hiddenField("password"))
+    draft.currentMechanism = "PLAIN"
+    precondition(!draft.hiddenField("username") && !draft.hiddenField("password"))
+    try checkIssue(language == .chinese ? "用户名" : "Username", profiles: [kafkaNone])
+    draft.setInput("username", to: "u")
+    try checkIssue(language == .chinese ? "密码" : "Password", profiles: [kafkaNone])
+    draft.setInput("password", to: "p")
+    let kafkaToPlain = try draft.request(name: name, profiles: [kafkaNone])
+    precondition(kafkaToPlain.values == ["mechanism": "PLAIN", "username": "u", "password": "p"])
+    var legacyKafkaNoPw = kafkaNone
+    legacyKafkaNoPw.upstreamAuth = nil
+    draft = ProxyDraft(EditItem(original: legacyKafkaNoPw, kind: "kafka"))
+    precondition(draft.originalUpstreamAuth == "NONE" && draft.currentMechanism == "NONE")
+    draft.currentMechanism = "PLAIN"
+    draft.currentMechanism = "NONE"
+    precondition(draft.entries.isEmpty)
+    try checkIssue(language == .chinese ? "没有变化" : "No changes", profiles: [legacyKafkaNoPw])
+    var legacyKafkaWithPw = kafkaPlain
+    legacyKafkaWithPw.upstreamAuth = nil
+    draft = ProxyDraft(EditItem(original: legacyKafkaWithPw, kind: "kafka"))
+    precondition(draft.originalUpstreamAuth == "" && draft.currentMechanism == "")
+    draft.currentMechanism = "NONE"
+    draft.currentMechanism = ""
+    precondition(draft.entries.isEmpty)
+    try checkIssue(language == .chinese ? "没有变化" : "No changes", profiles: [legacyKafkaWithPw])
+    // Trino auth switching & plaintext default port 8080.
+    let trinoPw = Profile(
+      name: name, kind: "trino",
+      values: ["host": "t.example.test", "port": "8443", "username": "u",
+               "auth": "PASSWORD", "password": "p"],
+      port: 18082, access: "session").summary
+    draft = ProxyDraft(EditItem(original: trinoPw, kind: "trino"))
+    precondition(draft.currentTrinoAuth == "PASSWORD" && !draft.trinoNoAuth)
+    draft.currentTrinoAuth = "NONE"
+    precondition(draft.trinoNoAuth && draft.hiddenField("password"))
+    let trinoToNone = try draft.request(name: name, profiles: [trinoPw])
+    precondition(trinoToNone.values == ["auth": "NONE", "password": ""])
+    let trinoNone = Profile(
+      name: name, kind: "trino",
+      values: ["host": "t.example.test", "port": "8080", "username": "u", "auth": "NONE"],
+      port: 18082, access: "session").summary
+    var legacyTrinoNoPw = trinoNone
+    legacyTrinoNoPw.upstreamAuth = nil
+    draft = ProxyDraft(EditItem(original: legacyTrinoNoPw, kind: "trino"))
+    precondition(draft.originalUpstreamAuth == "NONE" && draft.currentTrinoAuth == "NONE")
+    draft.currentTrinoAuth = "PASSWORD"
+    draft.currentTrinoAuth = "NONE"
+    precondition(draft.entries.isEmpty)
+    try checkIssue(language == .chinese ? "没有变化" : "No changes", profiles: [legacyTrinoNoPw])
+    var legacyTrinoWithPw = trinoPw
+    legacyTrinoWithPw.upstreamAuth = nil
+    draft = ProxyDraft(EditItem(original: legacyTrinoWithPw, kind: "trino"))
+    precondition(draft.originalUpstreamAuth == "" && draft.currentTrinoAuth == "")
+    draft.currentTrinoAuth = "NONE"
+    draft.currentTrinoAuth = ""
+    precondition(draft.entries.isEmpty)
+    try checkIssue(language == .chinese ? "没有变化" : "No changes", profiles: [legacyTrinoWithPw])
+    draft = ProxyDraft(EditItem(original: nil, kind: "trino"))
+    let trinoPort = proxySpecs["trino"]!.fields.first { $0.key == "port" }!
+    precondition(draft.preset(for: trinoPort) == "8443")
+    draft.plaintextUpstream = true
+    precondition(draft.preset(for: trinoPort) == "8080")
+    draft.setInput("host", to: "plain-trino.example.test")
+    draft.setInput("username", to: "demo")
+    draft.setInput("password", to: "fixture")
+    let trinoPlainReq = try draft.request(name: name, profiles: [])
+    precondition(trinoPlainReq.values?["port"] == "8080")
+    // New S3 http:// auto-switches to plaintext, while manual TLS remains allowed.
+    draft = ProxyDraft(EditItem(original: nil, kind: "s3"))
+    draft.setInput("endpoint", to: "http://127.0.0.1:9000")
+    precondition(draft.plaintextUpstream)
+    draft.plaintextUpstream = false
+    precondition(!draft.plaintextUpstream)
+    draft.setInput("endpoint", to: "http://127.0.0.1:9001")
+    precondition(!draft.plaintextUpstream)
+    draft.setInput("region", to: "us-east-1")
+    draft.setInput("bucket", to: "demo-bucket")
+    draft.setInput("ak", to: "example-ak")
+    draft.setInput("sk", to: "example-sk")
+    let s3TLSReq = try draft.request(name: name, profiles: [])
+    precondition(s3TLSReq.values?["endpoint"] == "http://127.0.0.1:9001")
+    precondition(s3TLSReq.values?["upstream_transport"] == "tls")
     draft = ProxyDraft(EditItem(original: nil, kind: "trino"))
     precondition(draft.entries == ["auth": "PASSWORD"])
     try checkIssue(host)
@@ -680,6 +920,10 @@ import SwiftUI
       HTTPTrialView(trial: HTTPTrial(domain: host, route: route, mode: "pre")), "trial", 665, 640,
       true)
     try render(Editor(EditItem(original: nil, kind: "redis")), "redis", 520, 590, false)
+    try render(Editor(EditItem(original: nil, kind: "mysql")), "mysql", 520, 590, false)
+    let unencrypted = Profile(name: "dev-cache", kind: "redis", values: ["upstream_transport": "plaintext"],
+                              port: 16379, access: "session")
+    try render(Editor(EditItem(original: unencrypted.summary, kind: "redis")), "redis-plaintext", 520, 590, false)
     try render(Editor(EditItem(original: nil, kind: "env")), "new-secret", 520, 590, false)
     try render(
       Editor(EditItem(original: profiles[0], kind: "env")), "edit-secret", 520, 590, true)

@@ -123,7 +123,27 @@ struct Profile: Codable {
   var relay: String?
   var router: Bool?
 
-  // The default database or index is the only upstream value shared with the app. It is not a credential.
+  // Expose only the local client's database and non-sensitive transport/auth status.
+  var plaintextUpstream: Bool {
+    proxySpecs[kind]?.supportsUpstreamTransport == true && values["upstream_transport"] == "plaintext"
+  }
+
+  var localTLS: Bool? {
+    switch values["local_tls"] {
+    case "enabled": return true
+    case "disabled": return false
+    default: return nil
+    }
+  }
+
+  var upstreamAuth: String? {
+    switch kind {
+    case "kafka": return values["mechanism"]
+    case "trino": return values["auth"]
+    default: return nil
+    }
+  }
+
   var clientDatabase: String? {
     let key = kind == "mysql" ? "database" : kind == "redis" ? "db" : nil
     return key.flatMap { values[$0] }.flatMap { $0.isEmpty ? nil : $0 }
@@ -135,7 +155,8 @@ struct Profile: Codable {
       version: version, group: http?.group, detail: http?.summary,
       localUsername: localLogin?.username,
       bucketMode: bucketMode, capture: capture, interceptor: interceptor, interceptorSHA256: interceptorSHA256,
-      clientDatabase: clientDatabase)
+      clientDatabase: clientDatabase, plaintextUpstream: plaintextUpstream ? true : nil,
+      localTLS: localTLS, upstreamAuth: upstreamAuth)
   }
 }
 
@@ -155,6 +176,9 @@ struct Summary: Codable, Identifiable {
   var interceptor: String?
   var interceptorSHA256: String?
   var clientDatabase: String?
+  var plaintextUpstream: Bool?
+  var localTLS: Bool?
+  var upstreamAuth: String?
 }
 
 enum DebugCommand: String, Codable {

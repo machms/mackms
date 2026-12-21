@@ -75,7 +75,7 @@ func TestGrantCapacityAndExpiry(t *testing.T) {
 func TestPageBytesAndDefaultHTTPSPort(t *testing.T) {
 	const rows = ` [ [1234567890123456789012, 0.0200, {"nextUri": "literal"}] ] `
 	raw := []byte(`{"next\u0055ri": "https://COORDINATOR.test` + pagePath + `?a=1&a=2","data":` + rows + `,"partialCancelUri":null,"id":"demo"}`)
-	page, err := parsePage(raw, "coordinator.test:443")
+	page, err := parsePage(raw, "https", "coordinator.test:443")
 	if err != nil || page.links.next != pagePath+"?a=1&a=2" {
 		t.Fatal("lost coordinator path or query", err)
 	}

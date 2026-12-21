@@ -1,9 +1,16 @@
 package s3
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/xml"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -255,4 +262,139 @@ func TestListObjectsV2(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestS3UpstreamTransport(t *testing.T) {
+	doGet := func(t *testing.T, values map[string]string, roots *x509.CertPool) int {
+		t.Helper()
+		w := core.New(core.Profile{Kind: "s3", Access: "loopback", Values: values})
+		w.Roots = roots
+		t.Cleanup(w.Close)
+		g, err := gateway(w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, p := net.Pipe()
+		t.Cleanup(func() {
+			c.Close()
+			p.Close()
+		})
+		w.Sessions.Track(c)
+		req := httptest.NewRequest("GET", "/test-bucket/item", nil)
+		req.Host = c.LocalAddr().String()
+		rec := httptest.NewRecorder()
+		g.ServeHTTP(rec, req.WithContext(objectstore.ConnContext(req.Context(), c)))
+		return rec.Code
+	}
+
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/test-bucket/item" || !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 Credential=test-ak/") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer plainSrv.Close()
+
+	plainAddr := plainSrv.Listener.Addr().String()
+	for _, endpoint := range []string{"http://" + plainAddr, "https://" + plainAddr, plainAddr} {
+		t.Run("plaintext/"+endpoint, func(t *testing.T) {
+			code := doGet(t, map[string]string{
+				"endpoint":           endpoint,
+				"region":             "us-east-1",
+				"bucket":             "test-bucket",
+				"ak":                 "test-ak",
+				"sk":                 "test-secret",
+				"upstream_transport": "plaintext",
+			}, nil)
+			if code != http.StatusOK {
+				t.Fatalf("endpoint %q: got %d, want 200", endpoint, code)
+			}
+		})
+	}
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(time.Hour),
+		DNSNames:     []string{"s3.example.test"},
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(der)
+	pin := hex.EncodeToString(sum[:])
+
+	tlsSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/test-bucket/item" || !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 Credential=test-ak/") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	tlsSrv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{{
+			Certificate: [][]byte{der},
+			PrivateKey:  key,
+		}},
+	}
+	tlsSrv.StartTLS()
+	defer tlsSrv.Close()
+
+	tlsAddr := tlsSrv.Listener.Addr().String()
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+
+	t.Run("tls/untrusted", func(t *testing.T) {
+		code := doGet(t, map[string]string{
+			"endpoint": tlsAddr,
+			"region":   "us-east-1",
+			"bucket":   "test-bucket",
+			"ak":       "test-ak",
+			"sk":       "test-secret",
+		}, nil)
+		if code != http.StatusBadGateway {
+			t.Fatalf("got %d, want 502", code)
+		}
+	})
+
+	t.Run("tls/pinned", func(t *testing.T) {
+		code := doGet(t, map[string]string{
+			"endpoint":        tlsAddr,
+			"region":          "us-east-1",
+			"bucket":          "test-bucket",
+			"ak":              "test-ak",
+			"sk":              "test-secret",
+			"tls_cert_sha256": pin,
+		}, nil)
+		if code != http.StatusOK {
+			t.Fatalf("got %d, want 200", code)
+		}
+	})
+
+	t.Run("tls/server_name_with_ca", func(t *testing.T) {
+		code := doGet(t, map[string]string{
+			"endpoint":        tlsAddr,
+			"region":          "us-east-1",
+			"bucket":          "test-bucket",
+			"ak":              "test-ak",
+			"sk":              "test-secret",
+			"tls_server_name": "s3.example.test",
+		}, pool)
+		if code != http.StatusOK {
+			t.Fatalf("got %d, want 200", code)
+		}
+	})
 }

@@ -29,11 +29,11 @@ func (f Field) DisplayLabel() string {
 }
 
 type Definition struct {
-	Name, EnvPrefix string
-	DefaultPort     int
-	AccessModes     []string
-	Fields          []Field
-	LocalFields     []string
+	ID, Name, EnvPrefix string
+	DefaultPort         int
+	AccessModes         []string
+	Fields              []Field
+	LocalFields         []string
 }
 
 func (d Definition) Supports(access string) bool { return slices.Contains(d.AccessModes, access) }
@@ -47,9 +47,28 @@ func (d Definition) Field(key string) (Field, bool) {
 	return Field{}, false
 }
 
+// ValidateField checks a single field key and value without requiring companion fields.
+func (d Definition) ValidateField(key, value string) error {
+	f, ok := d.Field(key)
+	limit := 4096
+	if key == "jump_hosts" || key == "private_key" || key == "certificate" {
+		limit = 65536
+	}
+	if !ok || len(value) > limit || strings.ContainsRune(value, 0) {
+		return errors.New(locale.Text("代理字段无效", "Invalid proxy field"))
+	}
+	if value != "" && !f.valid(value) {
+		return errors.New(locale.Text("请检查上游字段 ", "Check the upstream field ") + f.DisplayLabel())
+	}
+	return nil
+}
+
 // Validate is also applied in the worker before binding any local port. No
 // errors here may contain values provided in the profile.
 func (d Definition) Validate(values map[string]string) error {
+	if values["upstream_transport"] == "plaintext" && (values["tls_server_name"] != "" || values["tls_cert_sha256"] != "") {
+		return errors.New(locale.Text("明文上游不能设置 TLS 证书域名或指纹", "Plaintext upstreams cannot use a TLS server name or certificate fingerprint"))
+	}
 	for key, value := range values {
 		limit := 4096
 		if key == "jump_hosts" || key == "private_key" || key == "certificate" {
@@ -69,6 +88,24 @@ func (d Definition) Validate(values map[string]string) error {
 		}
 		if !f.valid(value) {
 			return errors.New(locale.Text("请检查上游字段 ", "Check the upstream field ") + f.DisplayLabel())
+		}
+	}
+	if d.ID == "kafka" {
+		if values["mechanism"] == "NONE" {
+			if values["username"] != "" || values["password"] != "" {
+				return errors.New(locale.Text("无 SASL 认证时不能填写用户名或密码", "Leave username and password empty when SASL mechanism is NONE"))
+			}
+		} else if values["username"] == "" || values["password"] == "" {
+			return errors.New(locale.Text("缺少上游必填字段", "A required upstream field is missing"))
+		}
+	}
+	if d.ID == "trino" {
+		if values["auth"] == "NONE" {
+			if values["password"] != "" {
+				return errors.New(locale.Text("无密码认证时不能填写密码或 JWT", "Leave password empty when authentication is NONE"))
+			}
+		} else if values["password"] == "" {
+			return errors.New(locale.Text("缺少上游必填字段", "A required upstream field is missing"))
 		}
 	}
 	return nil
@@ -128,7 +165,8 @@ func (f Field) valid(value string) bool {
 		}
 		return true
 	case "endpoint":
-		endpoint := strings.TrimSuffix(strings.TrimPrefix(value, "https://"), "/")
+		endpoint := strings.TrimPrefix(strings.TrimPrefix(value, "https://"), "http://")
+		endpoint = strings.TrimSuffix(endpoint, "/")
 		host, port, hasPort := strings.Cut(endpoint, ":")
 		return len(host) <= 253 && (!hasPort || validPort(port))
 	case "expiry":

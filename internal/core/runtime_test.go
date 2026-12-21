@@ -38,7 +38,11 @@ func TestRejectBeforeDispatch(t *testing.T) {
 		},
 		func(p *Profile) {
 			p.Kind = "s3"
-			p.Values = map[string]string{"endpoint": "http://bad.example", "region": "test", "bucket": "example", "ak": "id", "sk": "fixture"}
+			p.Values = map[string]string{"endpoint": "ftp://bad.example", "region": "test", "bucket": "example", "ak": "id", "sk": "fixture"}
+		},
+		func(p *Profile) {
+			p.Kind = "aliyun-oss"
+			p.Values = map[string]string{"endpoint": "http://oss-cn-hangzhou.aliyuncs.com", "region": "cn-hangzhou", "bucket": "example", "ak": "id", "sk": "fixture"}
 		},
 	} {
 		cfg := config(t)

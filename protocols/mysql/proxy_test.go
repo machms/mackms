@@ -2,11 +2,16 @@ package mysql
 
 import (
 	"context"
+	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -171,6 +176,127 @@ func testMySQLBridge(t *testing.T, clientDB, defaultDB, wantDB string, clientDep
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMySQLUpstreamTransport(t *testing.T) {
+	fixture := httptest.NewTLSServer(nil)
+	defer fixture.Close()
+	pin := fmt.Sprintf("%X", sha256.Sum256(fixture.Certificate().Raw))
+	for _, tc := range []struct {
+		name, mode, serverName, fingerprint string
+		noTLS, trusted, localTLS, noKey     bool
+		wantError, reason                   string
+	}{
+		{name: "legacy rejects unknown CA", wantError: "TLS certificate", reason: "unknown_authority"},
+		{name: "untrusted pinned leaf", fingerprint: pin},
+		{name: "wrong pin even if trusted", trusted: true, fingerprint: strings.Repeat("00", 32), wantError: "TLS certificate", reason: "fingerprint_mismatch"},
+		{name: "wrong name", trusted: true, serverName: "hidden.example.test", wantError: "TLS certificate", reason: "hostname_mismatch"},
+		{name: "pin also checks explicit name", fingerprint: pin, serverName: "hidden.example.test", wantError: "TLS certificate", reason: "hostname_mismatch"},
+		{name: "legacy rejects plaintext", noTLS: true, wantError: "TLS"},
+		{name: "explicit TLS rejects plaintext", noTLS: true, mode: "tls", wantError: "TLS"},
+		{name: "explicit plaintext", noTLS: true, mode: "plaintext"},
+		{name: "local TLS with plaintext upstream", noTLS: true, localTLS: true, mode: "plaintext"},
+		{name: "plaintext authentication unavailable", noTLS: true, noKey: true, mode: "plaintext", wantError: "upstream handshake failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			cfg := fixture.TLS.Clone()
+			if tc.noTLS {
+				cfg = nil
+			}
+			// The test server's accounts use caching_sha2_password, which
+			// requires an RSA key for full authentication without TLS.
+			key := fixture.TLS.Certificates[0].PrivateKey.(*rsa.PrivateKey)
+			backend := server.NewServer("8.0.36-test", mysql.DEFAULT_COLLATION_ID, mysql.AUTH_CACHING_SHA2_PASSWORD, key, cfg)
+			if tc.noKey {
+				backend = server.NewServer("8.0.36-test", mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, nil)
+			}
+			done := make(chan error, 1)
+			go func() {
+				c, err := l.Accept()
+				if err != nil {
+					done <- err
+					return
+				}
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(5 * time.Second))
+				srv, err := backend.NewConn(c, "remote-user", "remote-secret", &upstreamHandler{})
+				if err == nil {
+					err = srv.HandleCommand()
+				}
+				done <- err
+			}()
+			host, port, _ := net.SplitHostPort(l.Addr().String())
+			w := core.New(core.Profile{Kind: "mysql", Access: "session", Values: map[string]string{
+				"host": host, "port": port, "username": "remote-user", "password": "remote-secret",
+				"upstream_transport": tc.mode, "tls_server_name": tc.serverName, "tls_cert_sha256": tc.fingerprint,
+			}})
+			defer w.Close()
+			if tc.localTLS {
+				w.Config.Values["local_tls"] = "enabled"
+			}
+			w.Roots = x509.NewCertPool()
+			if tc.trusted {
+				w.Roots.AddCert(fixture.Certificate())
+			}
+			w.Sessions.Grant("session", "local-only")
+			w.Debug.Command("basic", "mysql")
+			local, err := w.ListenExtra()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := Start(w, local); err != nil {
+				t.Fatal(err)
+			}
+			c, err := client.ConnectWithTimeout(local.Addr().String(), "session", "local-only", "", 3*time.Second, func(c *client.Conn) error {
+				c.ReadTimeout = 5 * time.Second
+				if tc.localTLS {
+					c.SetTLSConfig(&tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
+				}
+				return nil
+			})
+			if err == nil {
+				defer c.Close()
+			}
+			if tc.wantError == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Ping(); err != nil {
+					t.Fatal(err)
+				}
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			var failure *mysql.MyError
+			if !errors.As(err, &failure) || failure.Code != 1105 || failure.State != "HY000" || !strings.Contains(failure.Message, tc.wantError) {
+				t.Fatalf("unexpected handshake result: %v", err)
+			}
+			if err := <-done; err == nil {
+				t.Fatal("unexpected upstream command")
+			}
+			reply, err := w.Debug.Command("read", "mysql")
+			var snapshot struct{ Lines []string }
+			if err != nil || json.Unmarshal(reply, &snapshot) != nil {
+				t.Fatal("invalid debug reply")
+			}
+			log := strings.Join(snapshot.Lines, "\n")
+			if tc.reason != "" && !strings.Contains(log, `reason="tls_certificate" cause="`+tc.reason+`"`) {
+				t.Fatal("missing certificate diagnosis", log)
+			}
+			for _, secret := range []string{"hidden.example.test", "remote-secret", "remote-user", "local-only", pin} {
+				if strings.Contains(log+failure.Message, secret) {
+					t.Fatal("upstream details leaked")
+				}
+			}
+		})
 	}
 }
 

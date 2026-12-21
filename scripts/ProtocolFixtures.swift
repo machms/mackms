@@ -10,10 +10,18 @@ extension ProtocolSpec {
       "brokers": "localhost:1,localhost:2", "mechanism": "SCRAM-SHA-256",
     ]
     if id == "ssh" { return ["host":"127.0.0.1", "port":"22", "username":"tester", "password":"ssh-sample"] }
-    return Dictionary(
+    var values = Dictionary(
       uniqueKeysWithValues: fields.filter(\.required).map {
         ($0.key, samples[$0.key] ?? $0.options.first ?? "sample-upstream")
       })
+    if id == "kafka" {
+      values["username"] = "restricted"
+      values["password"] = "sample-upstream"
+    }
+    if id == "trino" {
+      values["password"] = "sample-upstream"
+    }
+    return values
   }
 }
 
@@ -64,6 +72,13 @@ func checkProtocolValidation() throws {
     var values = spec.testValues
     values[sample.key] = sample.value
     if sample.key == "expires" { values["token"] = "sample" }
+    if sample.kind == "kafka" && sample.key == "mechanism" && sample.value == "NONE" {
+      values["username"] = nil
+      values["password"] = nil
+    }
+    if sample.kind == "trino" && sample.key == "auth" && sample.value == "NONE" {
+      values["password"] = nil
+    }
     let accepted = (try? spec.validate(values, previous: nil, changes: values)) != nil
     precondition(accepted == sample.valid, "校验结果不一致 \(sample.kind).\(sample.key) \(sample.value)")
   }

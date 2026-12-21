@@ -103,3 +103,42 @@ func testOSS(t *testing.T, mode, root, other string) {
 		t.Fatal("forbidden requests escaped")
 	}
 }
+
+func TestOSSIgnoresPlaintextUpstream(t *testing.T) {
+	w := core.New(core.Profile{Kind: "aliyun-oss", Access: "loopback", Values: map[string]string{
+		"endpoint":           "oss-cn-hangzhou.aliyuncs.com",
+		"region":             "cn-hangzhou",
+		"bucket":             "test-bucket",
+		"ak":                 "test-ak",
+		"sk":                 "test-sk",
+		"upstream_transport": "plaintext",
+		"tls_server_name":    "other.example.test",
+	}})
+	defer w.Close()
+	if w.PlaintextUpstream() {
+		t.Fatal("aliyun-oss unexpectedly allowed plaintext upstream")
+	}
+	g, err := gateway(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, p := net.Pipe()
+	defer c.Close()
+	defer p.Close()
+	w.Sessions.Track(c)
+	var gotScheme string
+	g.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+		gotScheme = r.URL.Scheme
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})
+	req := httptest.NewRequest("GET", "/test-bucket/item", nil)
+	req.Host = c.LocalAddr().String()
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, req.WithContext(objectstore.ConnContext(req.Context(), c)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got %d, want 200", rec.Code)
+	}
+	if gotScheme != "https" {
+		t.Fatalf("got scheme %q, want https", gotScheme)
+	}
+}

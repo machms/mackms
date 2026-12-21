@@ -29,7 +29,7 @@ const help = `mkms · MacKMS 本地凭据管理
   mkms secret add 别名 [--fields token,secret]
   mkms secret list | info 别名 | update 别名 [--fields 字段] | remove 别名
   mkms proxy add 别名 --type 类型 [--port 端口] [--access session|loopback] [--bucket-mode alias|original]
-  mkms proxy update 别名 [--port 端口] [--access session|loopback] [--bucket-mode alias|original]
+  mkms proxy update 别名 [--port 端口] [--access session|loopback] [--bucket-mode alias|original] [--fields 字段]
   mkms proxy list | info 别名 | remove 别名
   mkms proxy rename 旧别名 新别名
   mkms proxy start 别名… --access loopback [--ttl 30m | --until-shutdown]
@@ -54,7 +54,7 @@ const helpEnglish = `mkms · MacKMS local credential manager
   mkms secret list | info ALIAS | update ALIAS [--fields FIELDS] | remove ALIAS
   mkms ssh ALIAS [COMMAND...]
   mkms proxy add ALIAS --type TYPE [--port PORT] [--access session|loopback] [--bucket-mode alias|original]
-  mkms proxy update ALIAS [--port PORT] [--access session|loopback] [--bucket-mode alias|original]
+  mkms proxy update ALIAS [--port PORT] [--access session|loopback] [--bucket-mode alias|original] [--fields FIELDS]
   mkms proxy list | info ALIAS | remove ALIAS
   mkms proxy rename OLD_ALIAS NEW_ALIAS
   mkms proxy start ALIAS… --access loopback [--ttl 30m | --until-shutdown]
@@ -358,6 +358,8 @@ func edit(domain, op string, args []string, send client, read func(string) (stri
 		return errors.New(locale.Text("请指定旧别名和不同的新别名", "Specify the old alias and a different new alias"))
 	}
 	fields := []string{"token"}
+	var existing map[string]bool
+	var selectedFields []string
 	if op != "add" {
 		r, err := send(request{Action: "status"})
 		if err != nil {
@@ -370,6 +372,10 @@ func edit(domain, op string, args []string, send client, read func(string) (stri
 			if p.Name == q.Name && (p.Kind == "env") == (domain == "secret") {
 				q.Version, q.Kind, q.Access, q.Port = p.Version, p.Kind, p.Access, p.Port
 				fields = p.Fields
+				existing = make(map[string]bool, len(p.Fields))
+				for _, f := range p.Fields {
+					existing[f] = true
+				}
 			}
 		}
 		if q.Version == "" {
@@ -402,6 +408,20 @@ func edit(domain, op string, args []string, send client, read func(string) (stri
 		switch {
 		case domain == "secret" && k == "--fields":
 			fields = strings.Split(v, ",")
+		case domain == "proxy" && op == "update" && k == "--fields":
+			if selectedFields != nil {
+				return errors.New(locale.Text("--fields 只能指定一次", "Specify --fields only once"))
+			}
+			if v == "" {
+				return errors.New(locale.Text("--fields 不能为空", "--fields cannot be empty"))
+			}
+			parts := strings.Split(v, ",")
+			for _, part := range parts {
+				if part == "" {
+					return errors.New(locale.Text("字段名无效", "Invalid field name"))
+				}
+			}
+			selectedFields = parts
 		case domain == "proxy" && k == "--port":
 			port, err := strconv.Atoi(v)
 			if err != nil || port < 1024 || port > 65535 {
@@ -450,10 +470,22 @@ func edit(domain, op string, args []string, send client, read func(string) (stri
 		}
 		// Policy-only updates keep the existing upstream values in the daemon.
 		fields = nil
-		if op == "add" || len(args) == 1 {
+		if op == "add" || (op == "update" && len(args) == 1) {
 			for _, f := range spec.Fields {
 				fields = append(fields, f.Key)
 			}
+		} else if op == "update" && len(selectedFields) > 0 {
+			seen := make(map[string]bool, len(selectedFields))
+			for _, key := range selectedFields {
+				if _, ok := spec.Field(key); !ok {
+					return errors.New(locale.Text("不支持该上游字段", "Unsupported upstream field"))
+				}
+				if seen[key] {
+					return errors.New(locale.Text("字段重复", "Duplicate field"))
+				}
+				seen[key] = true
+			}
+			fields = selectedFields
 		}
 	}
 	// Validate the whole list before asking for the first secret.
@@ -465,6 +497,13 @@ func edit(domain, op string, args []string, send client, read func(string) (stri
 			return errors.New(locale.Text("字段重复", "Duplicate field"))
 		}
 		q.Values[field] = ""
+	}
+	keepOnEmpty := domain == "proxy" && op == "update" && len(selectedFields) == 0
+	if keepOnEmpty && len(args) == 1 && len(fields) > 0 {
+		fmt.Println(locale.Text(
+			"直接回车保留已配置项；如需清空可选字段请使用 --fields 字段名 并回车留空。",
+			"Press Return to keep configured fields. To clear an optional field, use --fields FIELD and press Return.",
+		))
 	}
 	for _, field := range fields {
 		prompt := field
@@ -481,20 +520,40 @@ func edit(domain, op string, args []string, send client, read func(string) (stri
 			}
 			if op == "add" && f.Default != "" {
 				prompt += fmt.Sprintf(locale.Text("（回车使用 %s）", " (press Return for %s)"), f.Default)
+			} else if keepOnEmpty && existing[field] {
+				prompt += locale.Text("（回车保留原值）", " (press Return to keep)")
 			}
 		}
 		s, err := read(prompt)
 		if err != nil {
 			return err
 		}
-		if s == "" && op == "add" {
-			s = f.Default
+		if s == "" {
+			if op == "add" {
+				s = f.Default
+			} else if keepOnEmpty {
+				delete(q.Values, field)
+				continue
+			}
 		}
 		q.Values[field] = s
 	}
 	if domain == "proxy" && len(fields) > 0 {
-		if err := catalog.Protocols[q.Kind].Validate(q.Values); err != nil {
-			return err
+		spec := catalog.Protocols[q.Kind]
+		if op == "add" {
+			if err := spec.Validate(q.Values); err != nil {
+				return err
+			}
+		} else {
+			for _, key := range fields {
+				value, ok := q.Values[key]
+				if !ok || value == "" {
+					continue
+				}
+				if err := spec.ValidateField(key, value); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	_, err := send(q)

@@ -298,10 +298,6 @@ func ServeTCP(l net.Listener, handle func(net.Conn)) {
 	}()
 }
 
-func (r *Runtime) TLSConfig(host string) *tls.Config {
-	return &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host, RootCAs: r.Roots}
-}
-
 // UpstreamDialer shares the original handshake budget with the downstream.
 // Cancel the raw socket below TLS so blocked writes and reads end together.
 func UpstreamDialer(client net.Conn) func(context.Context, string, string) (net.Conn, error) {
