@@ -58,6 +58,7 @@ struct ProtocolSpec: Identifiable {
 
   var localFields: [String] { local.map { $0.key } }
   var supportsBucketMode: Bool { id == "s3" || id == "aliyun-oss" }
+  var supportsUpstreamTransport: Bool { fields.contains { $0.key == "upstream_transport" } }
 
   func localValues(
     port: Int, grant: String, secret: String, app: String = "", bucket: String? = nil
@@ -94,7 +95,14 @@ extension InputField {
     case .select:
       guard options.contains(value) else { throw invalid }
     case .endpoint:
-      let endpoint = value.hasPrefix("https://") ? String(value.dropFirst(8)) : value
+      let endpoint: String
+      if value.hasPrefix("https://") {
+        endpoint = String(value.dropFirst(8))
+      } else if value.hasPrefix("http://") {
+        endpoint = String(value.dropFirst(7))
+      } else {
+        endpoint = value
+      }
       let parts = endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         .split(separator: ":")
       guard let host = parts.first, host.utf8.count <= 253,

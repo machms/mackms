@@ -29,11 +29,11 @@ func (f Field) DisplayLabel() string {
 }
 
 type Definition struct {
-	Name, EnvPrefix string
-	DefaultPort     int
-	AccessModes     []string
-	Fields          []Field
-	LocalFields     []string
+	ID, Name, EnvPrefix string
+	DefaultPort         int
+	AccessModes         []string
+	Fields              []Field
+	LocalFields         []string
 }
 
 func (d Definition) Supports(access string) bool { return slices.Contains(d.AccessModes, access) }
@@ -72,6 +72,24 @@ func (d Definition) Validate(values map[string]string) error {
 		}
 		if !f.valid(value) {
 			return errors.New(locale.Text("请检查上游字段 ", "Check the upstream field ") + f.DisplayLabel())
+		}
+	}
+	if d.ID == "kafka" {
+		if values["mechanism"] == "NONE" {
+			if values["username"] != "" || values["password"] != "" {
+				return errors.New(locale.Text("无 SASL 认证时不能填写用户名或密码", "Leave username and password empty when SASL mechanism is NONE"))
+			}
+		} else if values["username"] == "" || values["password"] == "" {
+			return errors.New(locale.Text("缺少上游必填字段", "A required upstream field is missing"))
+		}
+	}
+	if d.ID == "trino" {
+		if values["auth"] == "NONE" {
+			if values["password"] != "" {
+				return errors.New(locale.Text("无密码认证时不能填写密码或 JWT", "Leave password empty when authentication is NONE"))
+			}
+		} else if values["password"] == "" {
+			return errors.New(locale.Text("缺少上游必填字段", "A required upstream field is missing"))
 		}
 	}
 	return nil
@@ -131,7 +149,8 @@ func (f Field) valid(value string) bool {
 		}
 		return true
 	case "endpoint":
-		endpoint := strings.TrimSuffix(strings.TrimPrefix(value, "https://"), "/")
+		endpoint := strings.TrimPrefix(strings.TrimPrefix(value, "https://"), "http://")
+		endpoint = strings.TrimSuffix(endpoint, "/")
 		host, port, hasPort := strings.Cut(endpoint, ":")
 		return len(host) <= 253 && (!hasPort || validPort(port))
 	case "expiry":

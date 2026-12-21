@@ -143,8 +143,8 @@ protocols:
     env_prefix: TRINO
     access_modes: [session]
     local_template: trino
-    description: 本机使用 HTTP，在「连接参数」设置固定口令或使用 mkms run。上游使用 HTTPS。
-    description_en: Use HTTP locally with a password from Connection Settings or via mkms run. The coordinator uses HTTPS.
+    description: 本机使用 HTTP，在「连接参数」设置固定口令或使用 mkms run。上游默认使用 HTTPS 校验证书，支持密码、JWT 或无密码（NONE），也可按需选择明文。
+    description_en: Use HTTP locally with a password from Connection Settings or via mkms run. Upstream defaults to verified HTTPS with PASSWORD, JWT or NONE auth, and supports optional plaintext.
     fields:
       - key: host
         label: 上游主机
@@ -161,10 +161,13 @@ protocols:
         type: select
         required: true
         target: true
-        options: [PASSWORD, JWT]
-      - {key: password, label: 密码或 JWT, label_en: Password or JWT, type: password, required: true, sensitive: true}
+        options: [PASSWORD, JWT, NONE]
+      - {key: password, label: 密码或 JWT, label_en: Password or JWT, type: password, required: false, sensitive: true}
       - {key: catalog, label: 默认 Catalog, label_en: Default Catalog, type: string, pattern: &trinoName '[^\p{Cc}\p{Z}](?:[^\p{Cc}]*[^\p{Cc}\p{Z}])?'}
       - {key: schema, label: 默认 Schema, label_en: Default Schema, type: string, pattern: *trinoName}
+      - ref: upstream_transport
+      - ref: tls_server_name
+      - ref: tls_cert_sha256
 
   aliyun-oss:
     name: 阿里云 OSS
@@ -199,21 +202,24 @@ protocols:
     default_port: 19001
     env_prefix: S3
     local_template: object_storage
-    description: 填写支持路径风格寻址的 HTTPS 服务域名，可附端口。使用临时凭据时填写 RFC3339 过期时间。
-    description_en: Enter an HTTPS host that supports path-style addressing, optionally with a port. Include an RFC 3339 expiration time for temporary credentials.
+    description: 填写支持路径风格寻址的服务地址（可附端口）。默认校验上游 TLS 证书，也可指定证书域名、指纹或显式选择明文。使用临时凭据时填写 RFC3339 过期时间。
+    description_en: Enter a path-style S3 endpoint with an optional port. Upstream TLS verification is on by default, with optional server name, certificate pinning or plaintext. Include an RFC 3339 expiration time for temporary credentials.
     fields:
       - key: endpoint
         label: Endpoint
         type: endpoint
         required: true
         target: true
-        pattern: '(?:https://)?[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*(?::[0-9]{1,5})?/?'
+        pattern: '(?:https?://)?[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*(?::[0-9]{1,5})?/?'
       - ref: region
       - ref: bucket
       - ref: ak
       - ref: sk
       - ref: token
       - ref: expires
+      - ref: upstream_transport
+      - ref: tls_server_name
+      - ref: tls_cert_sha256
 
   kafka:
     name: Kafka
@@ -223,8 +229,8 @@ protocols:
     default_port: 19092
     env_prefix: KAFKA
     local_template: kafka
-    description: brokers 填写所有允许的节点，格式为 host:port，多个以英文逗号分隔。
-    description_en: List all allowed brokers as comma-separated host:port pairs.
+    description: brokers 填写所有允许的节点（host:port，英文逗号分隔）。默认校验上游 TLS 证书，支持 SASL 或无认证（NONE）及显式明文。
+    description_en: List all allowed brokers as comma-separated host:port pairs. Upstream TLS verification is on by default, supporting SASL or NONE auth and optional plaintext.
     fields:
       - {key: brokers, label: Broker 地址列表, label_en: Broker Addresses, type: host_list, required: true, target: true, max_items: 32}
       - key: mechanism
@@ -233,9 +239,12 @@ protocols:
         type: select
         required: true
         target: true
-        options: [PLAIN, SCRAM-SHA-256, SCRAM-SHA-512]
-      - ref: username
-      - ref: password
+        options: [PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, NONE]
+      - {ref: username, required: false}
+      - {ref: password, required: false}
+      - ref: upstream_transport
+      - ref: tls_server_name
+      - ref: tls_cert_sha256
 
   http:
     name: HTTP / HTTPS

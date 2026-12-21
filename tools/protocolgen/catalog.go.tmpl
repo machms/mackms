@@ -12,7 +12,7 @@ const (
 var Protocols = map[string]Definition{
 {{range .Protocols -}}
 	{{printf "%q" .ID}}: {
-		Name: {{printf "%q" .Name}}, EnvPrefix: {{printf "%q" .EnvPrefix}}, DefaultPort: {{.DefaultPort}},
+		ID: {{printf "%q" .ID}}, Name: {{printf "%q" .Name}}, EnvPrefix: {{printf "%q" .EnvPrefix}}, DefaultPort: {{.DefaultPort}},
 		AccessModes: []string{ {{list .AccessModes}} },
 		LocalFields: []string{ {{range .Local}}{{printf "%q" .Key}},{{end}} },
 		Fields: []Field{

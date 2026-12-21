@@ -14,10 +14,10 @@
 {{.Description}}
 {{- if .Fields}}
 
-| 上游字段 | 说明 | 类型 | 必填 | 修改时需重新录入完整配置 |
-| --- | --- | --- | --- | --- |
+| 上游字段 | 说明 | 类型 | 必填 |
+| --- | --- | --- | --- |
 {{- range .Fields}}
-| {{.Key}} | {{.Label}}{{if .Default}}（默认 {{.Default}}）{{end}}{{if .Options}}（{{join .Options "、"}}）{{end}}{{if .MaxItems}}（最多 {{.MaxItems}} 项）{{end}} | {{.Type}} | {{if .IsRequired}}是{{else if .RequiredWith}}填写 {{.RequiredWith}} 时{{else}}否{{end}} | {{if .Target}}是{{else}}否{{end}} |
+| {{.Key}} | {{.Label}}{{if .Default}}（默认 {{.Default}}）{{end}}{{if .Options}}（{{join .Options "、"}}）{{end}}{{if .MaxItems}}（最多 {{.MaxItems}} 项）{{end}} | {{.Type}} | {{if .IsRequired}}是{{else if .RequiredWith}}填写 {{.RequiredWith}} 时{{else}}否{{end}} |
 {{- end}}
 {{- end}}
 
