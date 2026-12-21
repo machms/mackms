@@ -18,7 +18,7 @@ var errPage = errors.New("invalid Trino page")
 var nextPath = regexp.MustCompile(`^/v1/statement/(?:queued|executing)/([a-zA-Z0-9_-]+)/[a-zA-Z0-9_-]+/[0-9]+$`)
 var partialPathPattern = regexp.MustCompile(`^/v1/statement/executing/partialCancel/([a-zA-Z0-9_-]+)/[0-9]+/[a-zA-Z0-9_-]+/[0-9]+$`)
 
-func statementPath(raw, authority, id string, pattern *regexp.Regexp) (string, error) {
+func statementPath(raw, scheme, authority, id string, pattern *regexp.Regexp) (string, error) {
 	if raw == "" {
 		return "", nil
 	}
@@ -26,12 +26,16 @@ func statementPath(raw, authority, id string, pattern *regexp.Regexp) (string, e
 		return "", errPage
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" || u.RawPath != "" {
+	if err != nil || u.Scheme != scheme || u.User != nil || u.Opaque != "" || u.RawPath != "" {
 		return "", errPage
 	}
 	host := u.Host
 	if !strings.Contains(host, ":") {
-		host += ":443"
+		if scheme == "http" {
+			host += ":80"
+		} else {
+			host += ":443"
+		}
 	}
 	if !strings.EqualFold(host, authority) {
 		return "", errPage
@@ -63,7 +67,7 @@ type page struct {
 
 // Decode only the outer object. Keep byte offsets so data, big integers,
 // strings and nested fields named nextUri stay byte-for-byte intact.
-func parsePage(raw []byte, authority string) (page, error) {
+func parsePage(raw []byte, scheme, authority string) (page, error) {
 	var p page
 	d := json.NewDecoder(bytes.NewReader(raw))
 	if t, err := d.Token(); err != nil || t != json.Delim('{') || !utf8.Valid(raw) {
@@ -120,11 +124,11 @@ func parsePage(raw []byte, authority string) (page, error) {
 		return p, errPage
 	}
 	var err error
-	p.links.next, err = statementPath(p.links.next, authority, p.links.id, nextPath)
+	p.links.next, err = statementPath(p.links.next, scheme, authority, p.links.id, nextPath)
 	if err != nil {
 		return p, err
 	}
-	p.links.partial, err = statementPath(p.links.partial, authority, p.links.id, partialPathPattern)
+	p.links.partial, err = statementPath(p.links.partial, scheme, authority, p.links.id, partialPathPattern)
 	return p, err
 }
 
