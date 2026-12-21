@@ -128,7 +128,13 @@ struct Profile: Codable {
     proxySpecs[kind]?.supportsUpstreamTransport == true && values["upstream_transport"] == "plaintext"
   }
 
-  var localTLS: Bool? { values["local_tls"] == "enabled" ? true : nil }
+  var localTLS: Bool? {
+    switch values["local_tls"] {
+    case "enabled": return true
+    case "disabled": return false
+    default: return nil
+    }
+  }
 
   var upstreamAuth: String? {
     switch kind {

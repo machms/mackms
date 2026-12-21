@@ -192,36 +192,39 @@ struct ProxyDraft {
     }
   }
 
-  var localTLSEnabled: Bool {
+  var legacyLocalTLS: Bool {
+    item.original?.localTLS == nil && item.original?.fields.contains("local_tls") == true
+  }
+
+  var originalLocalTLS: String {
+    if legacyLocalTLS { return "keep" }
+    return item.original?.localTLS == true ? "enabled" : ""
+  }
+
+  var currentLocalTLS: String {
     get {
-      if let mode = entries["local_tls"] { return mode == "enabled" }
-      return item.original?.localTLS == true
+      if let value = entries["local_tls"] { return value == "enabled" ? "enabled" : "" }
+      return originalLocalTLS
     }
     set {
-      if let old = item.original, (old.localTLS == true) == newValue {
-        entries["local_tls"] = nil
+      if item.original != nil && newValue == originalLocalTLS {
+        entries.removeValue(forKey: "local_tls")
       } else {
-        entries["local_tls"] = newValue ? "enabled" : ""
+        entries["local_tls"] = newValue == "enabled" ? "enabled" : ""
       }
     }
   }
 
-  var originalMechanism: String {
-    guard let old = item.original else { return "" }
-    if let auth = old.upstreamAuth { return auth }
-    return old.fields.contains("password") ? "" : "NONE"
-  }
-
-  var originalTrinoAuth: String {
+  var originalUpstreamAuth: String {
     guard let old = item.original else { return "" }
     if let auth = old.upstreamAuth { return auth }
     return old.fields.contains("password") ? "" : "NONE"
   }
 
   var currentMechanism: String {
-    get { entries["mechanism"] ?? originalMechanism }
+    get { entries["mechanism"] ?? originalUpstreamAuth }
     set {
-      if item.original != nil && newValue == originalMechanism {
+      if item.original != nil && newValue == originalUpstreamAuth {
         entries.removeValue(forKey: "mechanism")
       } else {
         entries["mechanism"] = newValue
@@ -230,9 +233,9 @@ struct ProxyDraft {
   }
 
   var currentTrinoAuth: String {
-    get { entries["auth"] ?? originalTrinoAuth }
+    get { entries["auth"] ?? originalUpstreamAuth }
     set {
-      if item.original != nil && newValue == originalTrinoAuth {
+      if item.original != nil && newValue == originalUpstreamAuth {
         entries.removeValue(forKey: "auth")
       } else {
         entries["auth"] = newValue
@@ -255,7 +258,7 @@ struct ProxyDraft {
 
   mutating func setInput(_ key: String, to value: String) {
     cleared.remove(key)
-    if value.isEmpty && item.original?.fields.contains(key) == true {
+    if value.isEmpty {
       entries.removeValue(forKey: key)
     } else {
       entries[key] = value
@@ -344,7 +347,7 @@ struct ProxyDraft {
       var typed = entries[field.key] ?? ""
       if field.key == "tls_server_name" || field.key == "tls_cert_sha256" {
         typed = typed.trimmingCharacters(in: .whitespacesAndNewlines)
-        if typed.isEmpty && item.original?.fields.contains(field.key) == true {
+        if typed.isEmpty && item.original != nil {
           continue
         }
       }
@@ -466,17 +469,22 @@ struct Editor: View {
         )).foregroundStyle(.secondary)
       }
     } else if key == "local_tls" {
-      Picker(label, selection: $proxy.localTLSEnabled) {
-        Text(L("仅明文（默认）", "Plaintext only (default)")).tag(false)
-        Text(L("允许 TLS 和明文", "Allow TLS and plaintext")).tag(true)
+      Picker(label, selection: $proxy.currentLocalTLS) {
+        if proxy.legacyLocalTLS {
+          Text(L("已配置，保持不变", "Configured — keep")).tag("keep")
+        }
+        Text(L("仅明文（默认）", "Plaintext only (default)")).tag("")
+        Text(L("允许 TLS 和明文", "Allow TLS and plaintext")).tag("enabled")
       }
     } else if kind == "kafka" && key == "mechanism" {
       Picker(label, selection: $proxy.currentMechanism) {
-        Text(
-          configured && proxy.originalMechanism.isEmpty
-            ? L("已配置，保持不变", "Configured — keep")
-            : L("请选择", "Select")
-        ).tag("")
+        if item.original == nil || proxy.originalUpstreamAuth.isEmpty {
+          Text(
+            configured
+              ? L("已配置，保持不变", "Configured — keep")
+              : L("请选择", "Select")
+          ).tag("")
+        }
         ForEach(field.options, id: \.self) { Text($0).tag($0) }
       }
       if proxy.kafkaNoAuth,
@@ -492,11 +500,13 @@ struct Editor: View {
       }
     } else if kind == "trino" && key == "auth" {
       Picker(label, selection: $proxy.currentTrinoAuth) {
-        Text(
-          configured && proxy.originalTrinoAuth.isEmpty
-            ? L("已配置，保持不变", "Configured — keep")
-            : L("请选择", "Select")
-        ).tag("")
+        if item.original == nil || proxy.originalUpstreamAuth.isEmpty {
+          Text(
+            configured
+              ? L("已配置，保持不变", "Configured — keep")
+              : L("请选择", "Select")
+          ).tag("")
+        }
         ForEach(field.options, id: \.self) { Text($0).tag($0) }
       }
       if proxy.trinoNoAuth, item.original?.fields.contains("password") == true {

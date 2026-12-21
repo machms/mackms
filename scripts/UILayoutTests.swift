@@ -168,11 +168,11 @@ import SwiftUI
                "password": "pw", "database": "sales", "local_tls": "enabled"],
       port: 13306, access: "session").summary
     draft = ProxyDraft(EditItem(original: mysqlSaved, kind: "mysql"))
-    precondition(draft.localTLSEnabled)
-    draft.localTLSEnabled = false
+    precondition(draft.currentLocalTLS == "enabled")
+    draft.currentLocalTLS = ""
     let mysqlLocalOff = try draft.request(name: name, profiles: [mysqlSaved])
     precondition(mysqlLocalOff.values == ["local_tls": ""])
-    draft.localTLSEnabled = true
+    draft.currentLocalTLS = "enabled"
     precondition(draft.entries.isEmpty)
     draft.clear("database")
     precondition(draft.cleared.contains("database") && !draft.retained("database"))
@@ -188,17 +188,52 @@ import SwiftUI
     draft.setInput("host", to: "new.example.test")
     let mysqlHostOnly = try draft.request(name: name, profiles: [mysqlSaved])
     precondition(mysqlHostOnly.values == ["host": "new.example.test"])
+    // Typing then clearing or whitespace-only on unconfigured optional fields keeps no-changes guard.
+    let mysqlMinimal = Profile(
+      name: name, kind: "mysql",
+      values: ["host": "old.example.test", "port": "3306", "username": "sample", "password": "pw"],
+      port: 13306, access: "session").summary
+    draft = ProxyDraft(EditItem(original: mysqlMinimal, kind: "mysql"))
+    draft.setInput("database", to: "temp")
+    draft.setInput("database", to: "")
+    precondition(draft.entries["database"] == nil)
+    try checkIssue(language == .chinese ? "没有变化" : "No changes", profiles: [mysqlMinimal])
+    draft.setInput("tls_server_name", to: "   ")
+    try checkIssue(language == .chinese ? "没有变化" : "No changes", profiles: [mysqlMinimal])
+    draft.setInput("host", to: "next.example.test")
+    let mysqlNextHostOnly = try draft.request(name: name, profiles: [mysqlMinimal])
+    precondition(mysqlNextHostOnly.values == ["host": "next.example.test"])
+    // Legacy Keychain Summary with local_tls in fields but nil localTLS must preserve or explicitly change.
+    for kind in ["mysql", "redis"] {
+      let legacyLocalPort = kind == "mysql" ? 13306 : 16379
+      let legacySummary = Summary(
+        name: name, kind: kind,
+        fields: ["host", "port", "username", "password", "local_tls"],
+        port: legacyLocalPort, access: "session", version: "legacy-v1", localTLS: nil)
+      draft = ProxyDraft(EditItem(original: legacySummary, kind: kind))
+      precondition(draft.legacyLocalTLS && draft.currentLocalTLS == "keep")
+      try checkIssue(language == .chinese ? "没有变化" : "No changes", profiles: [legacySummary])
+      draft.currentLocalTLS = ""
+      let disableLegacy = try draft.request(name: name, profiles: [legacySummary])
+      precondition(disableLegacy.values == ["local_tls": ""])
+      draft.currentLocalTLS = "enabled"
+      let enableLegacy = try draft.request(name: name, profiles: [legacySummary])
+      precondition(enableLegacy.values == ["local_tls": "enabled"])
+      draft.currentLocalTLS = "keep"
+      precondition(draft.entries["local_tls"] == nil)
+      try checkIssue(language == .chinese ? "没有变化" : "No changes", profiles: [legacySummary])
+    }
     let redisPlainSaved = Profile(
       name: name, kind: "redis",
       values: ["host": "old.example.test", "port": "6379", "password": "pw",
                "upstream_transport": "plaintext"],
       port: 16379, access: "session").summary
     draft = ProxyDraft(EditItem(original: redisPlainSaved, kind: "redis"))
-    precondition(!draft.localTLSEnabled && draft.plaintextUpstream)
+    precondition(draft.currentLocalTLS == "" && draft.plaintextUpstream)
     draft.setInput("host", to: "new.example.test")
     let redisHostOnly = try draft.request(name: name, profiles: [redisPlainSaved])
     precondition(redisHostOnly.values == ["host": "new.example.test"])
-    draft.localTLSEnabled = true
+    draft.currentLocalTLS = "enabled"
     let redisHostAndTLS = try draft.request(name: name, profiles: [redisPlainSaved])
     precondition(redisHostAndTLS.values == ["host": "new.example.test", "local_tls": "enabled"])
     let redisTLSSaved = Profile(
@@ -242,7 +277,7 @@ import SwiftUI
     var legacyKafkaNoPw = kafkaNone
     legacyKafkaNoPw.upstreamAuth = nil
     draft = ProxyDraft(EditItem(original: legacyKafkaNoPw, kind: "kafka"))
-    precondition(draft.originalMechanism == "NONE" && draft.currentMechanism == "NONE")
+    precondition(draft.originalUpstreamAuth == "NONE" && draft.currentMechanism == "NONE")
     draft.currentMechanism = "PLAIN"
     draft.currentMechanism = "NONE"
     precondition(draft.entries.isEmpty)
@@ -250,7 +285,7 @@ import SwiftUI
     var legacyKafkaWithPw = kafkaPlain
     legacyKafkaWithPw.upstreamAuth = nil
     draft = ProxyDraft(EditItem(original: legacyKafkaWithPw, kind: "kafka"))
-    precondition(draft.originalMechanism == "" && draft.currentMechanism == "")
+    precondition(draft.originalUpstreamAuth == "" && draft.currentMechanism == "")
     draft.currentMechanism = "NONE"
     draft.currentMechanism = ""
     precondition(draft.entries.isEmpty)
@@ -274,7 +309,7 @@ import SwiftUI
     var legacyTrinoNoPw = trinoNone
     legacyTrinoNoPw.upstreamAuth = nil
     draft = ProxyDraft(EditItem(original: legacyTrinoNoPw, kind: "trino"))
-    precondition(draft.originalTrinoAuth == "NONE" && draft.currentTrinoAuth == "NONE")
+    precondition(draft.originalUpstreamAuth == "NONE" && draft.currentTrinoAuth == "NONE")
     draft.currentTrinoAuth = "PASSWORD"
     draft.currentTrinoAuth = "NONE"
     precondition(draft.entries.isEmpty)
@@ -282,7 +317,7 @@ import SwiftUI
     var legacyTrinoWithPw = trinoPw
     legacyTrinoWithPw.upstreamAuth = nil
     draft = ProxyDraft(EditItem(original: legacyTrinoWithPw, kind: "trino"))
-    precondition(draft.originalTrinoAuth == "" && draft.currentTrinoAuth == "")
+    precondition(draft.originalUpstreamAuth == "" && draft.currentTrinoAuth == "")
     draft.currentTrinoAuth = "NONE"
     draft.currentTrinoAuth = ""
     precondition(draft.entries.isEmpty)

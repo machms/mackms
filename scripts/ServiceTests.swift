@@ -1161,7 +1161,7 @@ private final class PendingAuthentication: LAContext {
         let summary = try JSONEncoder().encode(secured.summary)
         precondition(secured.summary.plaintextUpstream == nil && !lastReason.contains("明文"))
         if spec.id == "mysql" || spec.id == "redis" {
-          precondition(secured.summary.localTLS == nil)
+          precondition(secured.summary.localTLS == false)
           var clearLocal = sample(spec.id)
           clearLocal.version = secured.version
           clearLocal.values = ["local_tls": ""]
@@ -1234,7 +1234,9 @@ private final class PendingAuthentication: LAContext {
         rejected(backMissing)
         backMissing.language = AppLanguage.english.rawValue
         let errReply = service.response(to: backMissing, cli: true, pid: getpid())
-        precondition(errReply.error?.range(of: #"\p{Han}"#, options: .regularExpression) == nil)
+        precondition(
+          errReply.error != nil
+            && errReply.error?.range(of: #"\p{Han}"#, options: .regularExpression) == nil)
         var backNoPass = sample("kafka")
         backNoPass.version = anon.version
         backNoPass.values = ["mechanism": "PLAIN", "username": "u2"]
@@ -1314,7 +1316,9 @@ private final class PendingAuthentication: LAContext {
         rejected(backMissing)
         backMissing.language = AppLanguage.english.rawValue
         let errReply = service.response(to: backMissing, cli: true, pid: getpid())
-        precondition(errReply.error?.range(of: #"\p{Han}"#, options: .regularExpression) == nil)
+        precondition(
+          errReply.error != nil
+            && errReply.error?.range(of: #"\p{Han}"#, options: .regularExpression) == nil)
 
         var back = sample("trino")
         back.version = anon.version

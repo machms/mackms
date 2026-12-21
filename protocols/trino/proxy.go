@@ -1,4 +1,4 @@
-// Package trino proxies Trino's direct client protocol through a fixed HTTPS coordinator.
+// Package trino proxies Trino's direct client protocol through a fixed HTTP or HTTPS coordinator.
 package trino
 
 import (
