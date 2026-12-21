@@ -8,18 +8,29 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/machms/mackms/internal/catalog"
 )
+
+func (r *Runtime) supportsUpstreamTLSConfig() bool {
+	spec, ok := catalog.Protocols[r.Config.Kind]
+	if !ok {
+		return false
+	}
+	_, has := spec.Field("upstream_transport")
+	return has
+}
 
 // PlaintextUpstream is an explicit profile choice, never a handshake fallback.
 func (r *Runtime) PlaintextUpstream() bool {
-	return (r.Config.Kind == "mysql" || r.Config.Kind == "redis") && r.Config.Values["upstream_transport"] == "plaintext"
+	return r.supportsUpstreamTLSConfig() && r.Config.Values["upstream_transport"] == "plaintext"
 }
 
 var errFingerprintMismatch = errors.New("certificate fingerprint mismatch")
 
 func (r *Runtime) TLSConfig(host string) *tls.Config {
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host, RootCAs: r.Roots}
-	if r.Config.Kind != "mysql" && r.Config.Kind != "redis" {
+	if !r.supportsUpstreamTLSConfig() {
 		return cfg
 	}
 	name := r.Config.Values["tls_server_name"]

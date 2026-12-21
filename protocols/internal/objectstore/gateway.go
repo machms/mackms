@@ -22,6 +22,7 @@ type Gateway struct {
 	worker         *core.Runtime
 	Transport      http.RoundTripper
 	target, prefix string
+	scheme         string
 	clientBucket   string
 	rewriteList    bool
 	expires        time.Time
@@ -30,7 +31,13 @@ type Gateway struct {
 
 // Endpoint and bucket have already passed the generated target rules in core.Open.
 func Endpoint(w *core.Runtime) string {
-	return strings.TrimSuffix(strings.TrimPrefix(w.Config.Values["endpoint"], "https://"), "/")
+	raw := w.Config.Values["endpoint"]
+	if w.Config.Kind == "s3" && strings.HasPrefix(raw, "http://") {
+		raw = strings.TrimPrefix(raw, "http://")
+	} else {
+		raw = strings.TrimPrefix(raw, "https://")
+	}
+	return strings.TrimSuffix(raw, "/")
 }
 
 func New(w *core.Runtime, target, prefix string, sign func(*http.Request, string) error) (*Gateway, error) {
@@ -55,14 +62,22 @@ func New(w *core.Runtime, target, prefix string, sign func(*http.Request, string
 			return nil, errors.New("invalid or expired STS token")
 		}
 	}
+	scheme := "https"
+	if w.PlaintextUpstream() {
+		scheme = "http"
+	}
+	host := target
+	if h, _, err := net.SplitHostPort(target); err == nil {
+		host = h
+	}
 	transport := &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: 8 * time.Second}).DialContext,
-		TLSClientConfig:     w.TLSConfig(""),
+		TLSClientConfig:     w.TLSConfig(host),
 		TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 45 * time.Second,
 		IdleConnTimeout: 60 * time.Second, MaxConnsPerHost: 32, DisableCompression: true,
 	}
 	return &Gateway{
-		worker: w, Transport: transport, target: target, prefix: prefix,
+		worker: w, Transport: transport, target: target, prefix: prefix, scheme: scheme,
 		clientBucket: clientBucket, rewriteList: clientBucket != v["bucket"],
 		expires: expiry, sign: sign,
 	}, nil
@@ -106,7 +121,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	target := url.URL{Scheme: "https", Host: g.target, Path: g.prefix + "/" + key,
+	target := url.URL{Scheme: g.scheme, Host: g.target, Path: g.prefix + "/" + key,
 		RawPath: g.prefix + "/" + rawKey, RawQuery: r.URL.RawQuery}
 	// A matching path-style bucket needs no translation. Preserve the exact
 	// escaping and whether the list URL had a trailing slash when signing.

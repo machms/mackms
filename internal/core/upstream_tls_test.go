@@ -16,7 +16,7 @@ import (
 )
 
 func TestUpstreamTLSDefaults(t *testing.T) {
-	for _, kind := range []string{"mysql", "redis", "kafka", "trino", "s3"} {
+	for _, kind := range []string{"mysql", "redis", "kafka", "trino", "s3", "aliyun-oss"} {
 		values := map[string]string{}
 		w := New(Profile{Kind: kind, Values: values})
 		defer w.Close()
@@ -27,14 +27,14 @@ func TestUpstreamTLSDefaults(t *testing.T) {
 				t.Fatalf("%s unexpectedly relaxed TLS for %q", kind, mode)
 			}
 		}
+		supportsCustomTLS := kind != "aliyun-oss"
 		values["tls_server_name"] = "db.example.test"
-		database := kind == "mysql" || kind == "redis"
 		cfg := w.TLSConfig("127.0.0.1")
-		if (cfg.ServerName == "db.example.test") != database || cfg.InsecureSkipVerify {
+		if (cfg.ServerName == "db.example.test") != supportsCustomTLS || cfg.InsecureSkipVerify {
 			t.Fatalf("%s applied the wrong name policy", kind)
 		}
 		values["upstream_transport"] = "plaintext"
-		if w.PlaintextUpstream() != database {
+		if w.PlaintextUpstream() != supportsCustomTLS {
 			t.Fatalf("%s applied the wrong transport policy", kind)
 		}
 	}
