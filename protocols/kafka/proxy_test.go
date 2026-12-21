@@ -125,11 +125,66 @@ func TestCoordinatorErrorWithoutAddress(t *testing.T) {
 }
 
 func TestKafkaNegotiationAndEndpoints(t *testing.T) {
-	apis := []kmsg.ApiVersionsResponseApiKey{{ApiKey: 17, MaxVersion: 0}, {ApiKey: 36, MaxVersion: 2}, {ApiKey: 18, MaxVersion: 7}}
-	session, _ := negotiate(apis, true)
-	loopback, _ := negotiate(apis, false)
-	if len(session) != 2 || session[0].ApiKey != 36 || len(loopback) != 1 || loopback[0].ApiKey != 18 {
-		t.Fatal("invalid SASL offer", session, loopback)
+	cases := []struct {
+		name string
+		apis []kmsg.ApiVersionsResponseApiKey
+		want []int16
+	}{
+		{
+			name: "without-sasl-apis",
+			apis: []kmsg.ApiVersionsResponseApiKey{{ApiKey: 3, MaxVersion: 12}, {ApiKey: 18, MaxVersion: 7}},
+			want: []int16{3, 18},
+		},
+		{
+			name: "zero-sasl-handshake-version",
+			apis: []kmsg.ApiVersionsResponseApiKey{{ApiKey: 17, MaxVersion: 0}, {ApiKey: 36, MaxVersion: 2}, {ApiKey: 18, MaxVersion: 7}},
+			want: []int16{18},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			session, allowSession := negotiate(tc.apis, true)
+			if _, has17 := allowSession[17]; has17 {
+				t.Fatalf("allowSession must not permit API 17: %v", allowSession)
+			}
+			if _, has36 := allowSession[36]; has36 {
+				t.Fatalf("allowSession must not permit API 36: %v", allowSession)
+			}
+			var got17, got36 *kmsg.ApiVersionsResponseApiKey
+			for i := range session {
+				switch session[i].ApiKey {
+				case 17:
+					got17 = &session[i]
+				case 36:
+					got36 = &session[i]
+				}
+			}
+			if got17 == nil || got17.MinVersion != 1 || got17.MaxVersion != 1 {
+				t.Fatalf("expected API 17 (MinVersion=1, MaxVersion=1) in session offer, got %+v", session)
+			}
+			if got36 == nil || got36.MinVersion != 0 || got36.MaxVersion != 1 {
+				t.Fatalf("expected API 36 (MinVersion=0, MaxVersion=1) in session offer, got %+v", session)
+			}
+			if len(session) != len(tc.want)+2 {
+				t.Fatalf("unexpected session offer count: got %+v", session)
+			}
+
+			loopback, allowLoopback := negotiate(tc.apis, false)
+			if len(loopback) != len(tc.want) {
+				t.Fatalf("unexpected loopback offer: got %+v", loopback)
+			}
+			for _, api := range loopback {
+				if api.ApiKey == 17 || api.ApiKey == 36 {
+					t.Fatalf("loopback offer must not include API %d: %+v", api.ApiKey, loopback)
+				}
+			}
+			if _, has17 := allowLoopback[17]; has17 {
+				t.Fatalf("allowLoopback must not permit API 17: %v", allowLoopback)
+			}
+			if _, has36 := allowLoopback[36]; has36 {
+				t.Fatalf("allowLoopback must not permit API 36: %v", allowLoopback)
+			}
+		})
 	}
 	host, port := "2001:db8:0::1", int32(9093)
 	if err := (brokerSet{"[2001:db8::1]:9093": 19093}).rewrite(&host, &port); err != nil || port != 19093 {
